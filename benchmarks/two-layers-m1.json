@@ -16,19 +16,21 @@
       "warp-lang": "1.18.0",
       "numpy": "2.5.5",
       "libigl": "2.6.3"
-    }
+    },
+    "gpu_cores": 8
   },
   "method": {
     "runs": 1,
     "reference_hz": 60,
     "simulated_seconds": 13.466666666666667,
     "clock": "Accumulated elapsed wall time per synchronized physics step, including the first step and saved trajectory copies. Loading, initialization, progress logging and video encoding excluded.",
-    "gpu": "MLX graph-network inference, Metal cloth pair search and conservative contact culling",
-    "cpu": "Four CPU workers for body queries, elastic gradients and Divide and Truncate. Final contact force accumulation follows the original order.",
+    "gpu": "FP16 network with fused neighbor reduction; Metal cloth pair search, gradients and motion projection for all five updates.",
+    "cpu": "Four workers update moving-body contact planes once per physics step. The host reads a refresh flag per projection and sizes rebuilt contact lists.",
     "precision": "FP16 neural layers. FP32 scale controller and physical state."
   },
   "measurement": {
     "scene": "two-layers",
+    "backend": "metal",
     "device": "Apple M1",
     "vertices": 23059,
     "triangles": 45411,
@@ -37,11 +39,11 @@
     "steps": 4040,
     "dt": 0.0033333333333333335,
     "query_radius_m": 0.007,
-    "simulation_seconds": 750.7401974584791,
-    "effective_fps": 1.0762711291274472,
+    "simulation_seconds": 513.273832385923,
+    "effective_fps": 1.574208442000754,
     "contact_refreshes": 10223,
     "frame_stride": 10,
-    "first_step_seconds": 0.2391383750073146
+    "first_step_seconds": 0.4451656660239678
   },
   "saved_frame_intersection_audit": {
     "frames": 405,
@@ -103,14 +105,14 @@
       "first_step_seconds": 1.777801541989902
     }
   },
-  "optimized_to_previous_speedup": 1.743784848461538,
+  "optimized_to_previous_speedup": 1.46265044132234,
   "saved_frame_equivalence": {
     "frames": 405,
     "bit_identical_float32_positions": true,
     "positions_npy_sha256": "68b6612bc5d8a332f2b28bd952c2dc6e2a25dd8a7ad6f85db6a5240d0403b171"
   },
   "first_50_step_profiles": {
-    "baseline": {
+    "a9dda98": {
       "steps": 50,
       "iterations": 5,
       "solver_seconds": 13.056081712042214,
@@ -122,7 +124,7 @@
         "network_synchronization_and_other_step_work": 2.6654302220422146
       }
     },
-    "optimized": {
+    "be12eea": {
       "steps": 50,
       "iterations": 5,
       "solver_seconds": 7.564827881084057,
@@ -133,6 +135,93 @@
         "force_gradients": 1.605990497,
         "network_synchronization_and_other_step_work": 2.5589126860840565
       }
+    },
+    "metal": {
+      "backend": "metal",
+      "steps": 50,
+      "iterations": 5,
+      "solver_seconds": 4.50042433294584,
+      "phase_seconds": {
+        "moving_body_queries": 1.2793459600000001,
+        "cloth_pair_search_and_refresh": 0.9143100380000001,
+        "cloth_projection_excluding_search": 0.2331174239999999,
+        "force_gradients": 0.377730917,
+        "network_including_device_sync": 1.6630451720000001,
+        "other_step_work": 0.032874821945839905
+      }
     }
-  }
+  },
+  "intermediate_m1_measurements": [
+    {
+      "commit": "be12eeaaed592f8e40ee165470117458c4f37bad",
+      "measurement": {
+        "scene": "two-layers",
+        "device": "Apple M1",
+        "vertices": 23059,
+        "triangles": 45411,
+        "body_triangles": 13776,
+        "iterations": 5,
+        "steps": 4040,
+        "dt": 0.0033333333333333335,
+        "query_radius_m": 0.007,
+        "simulation_seconds": 750.7401974584791,
+        "effective_fps": 1.0762711291274472,
+        "contact_refreshes": 10223,
+        "frame_stride": 10,
+        "first_step_seconds": 0.2391383750073146
+      }
+    },
+    {
+      "backend": "hybrid",
+      "measurement": {
+        "scene": "two-layers",
+        "device": "Apple M1",
+        "vertices": 23059,
+        "triangles": 45411,
+        "body_triangles": 13776,
+        "iterations": 5,
+        "steps": 4040,
+        "dt": 0.0033333333333333335,
+        "query_radius_m": 0.007,
+        "simulation_seconds": 657.2872144599678,
+        "effective_fps": 1.2292951729843993,
+        "contact_refreshes": 10223,
+        "frame_stride": 10,
+        "first_step_seconds": 0.21297662501456216,
+        "backend": "hybrid"
+      }
+    }
+  ],
+  "optimized_to_initial_speedup": 2.550547678173478,
+  "m1_to_published_rtx_step_time_ratio": 41.24934360822964,
+  "controlled_100_step_runs": {
+    "order": [
+      "be12eea",
+      "metal",
+      "metal",
+      "be12eea"
+    ],
+    "seconds": {
+      "be12eea": [
+        14.923754124116385,
+        14.932988207874587
+      ],
+      "metal": [
+        8.743129870097619,
+        8.657019335980294
+      ]
+    }
+  },
+  "contact_candidate_examples": [
+    {
+      "step": 200,
+      "vertex_triangle": 86753,
+      "edge_edge": 250605
+    },
+    {
+      "step": 3100,
+      "vertex_triangle": 61157,
+      "edge_edge": 178202
+    }
+  ]
 }

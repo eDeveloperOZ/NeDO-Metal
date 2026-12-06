@@ -12,24 +12,33 @@ import warp as wp
 
 from ..network import load_optimizer, graph_neighbors, initial_history
 from .scene import load_sequence, DT
+from .neighbors import neighbor_sum
 from .collision import ContactSolver, CPU_WORKERS, QUERY_RADIUS, array
 
 
-def run(data, output, iterations=5, steps=None):
+def run(data, output, iterations=5, steps=None, backend="metal"):
     with ThreadPoolExecutor(max_workers=CPU_WORKERS) as workers:
-        return _run(data, output, iterations, steps, workers)
+        return _run(data, output, iterations, steps, workers, backend)
 
 
-def _run(data, output, iterations, steps, workers):
+def _run(data, output, iterations, steps, workers, backend):
     scene = load_sequence(data)
     total = round(scene.times[-1] / DT)
     steps = total if steps is None else steps
     if not 1 <= steps <= total or iterations not in (5, 20):
         raise ValueError("Use a valid sequence length and 5 or 20 iterations")
+    if backend == "hybrid":
+        solver = ContactSolver
+    elif backend == "metal":
+        from .metal_solver import MetalSolver
+
+        solver = MetalSolver
+    else:
+        raise ValueError(f"Unknown garment backend {backend!r}")
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
     mx.set_default_device(mx.gpu)
-    geo = ContactSolver(scene, workers)
+    geo = solver(scene, workers)
     network = load_optimizer()
     # The paper uses half precision for the network and float for simulation state.
     # Keep the original scale controller in float, matching upstream fused inference.
@@ -37,6 +46,8 @@ def _run(data, output, iterations, steps, workers):
         layers = getattr(network, name)
         for layer in layers if isinstance(layers, list) else [layers]:
             layer.set_dtype(mx.float16)
+    for block in network.blocks:
+        block.neighbor_sum = neighbor_sum
     mx.eval(network.parameters())
     graph = graph_neighbors(geo.edge_ids, geo.n)
     pins = mx.zeros(geo.n, dtype=mx.bool_)
@@ -64,19 +75,9 @@ def _run(data, output, iterations, steps, workers):
         start = perf_counter()
         bnext = scene.body_at(step)
         prev = array(x, wp.vec3)
-        inertial = array(x + DT * v, wp.vec3)
+        inertia = x + DT * v
         geo.prepare_body(prev, body, bnext)
-        candidate = geo.project(prev, wp.clone(inertial))
-        for _ in range(iterations):
-            grad = geo.gradient(candidate, inertial, prev)
-            update, raw, scale = predict(mx.array(grad), hist)
-            mx.eval(update, raw, scale)
-            orig = candidate.numpy()
-            candidate = geo.project(
-                candidate, array(orig + np.asarray(update), wp.vec3)
-            )
-            hist = (raw, mx.array(candidate.numpy() - orig), scale)
-        nxt = candidate.numpy().copy()
+        nxt, hist = geo.advance(prev, inertia, hist, predict, iterations)
         if not np.isfinite(nxt).all():
             raise FloatingPointError(f"Nonfinite cloth state at step {step}")
         v = (nxt - x) / DT
@@ -104,6 +105,7 @@ def _run(data, output, iterations, steps, workers):
     elapsed = sum(timings)
     report = dict(
         scene="two-layers",
+        backend=backend,
         device=mx.device_info()["device_name"],
         vertices=geo.n,
         triangles=len(scene.faces),
@@ -129,8 +131,9 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--iterations", type=int, choices=(5, 20), default=5)
     parser.add_argument("--steps", type=int)
+    parser.add_argument("--backend", choices=("metal", "hybrid"), default="metal")
     args = parser.parse_args()
-    run(args.data, args.output, args.iterations, args.steps)
+    run(args.data, args.output, args.iterations, args.steps, args.backend)
 
 
 if __name__ == "__main__":

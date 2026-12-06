@@ -43,9 +43,9 @@ The tests exercise Metal contact search, dynamic buffer growth, exclusion of inc
 
 ## Where the M1 spends its time
 
-These profiles use the same first 50 steps of the two-layer stair climb with five optimizer iterations. Both were collected on the same MacBook Pro, one after the other with the same profiling script. The full-sequence benchmark in the README runs without the profiler.
+The following historical measurements use the first 50 steps, with five learned updates per step and wall-clock timing on the same MacBook Pro.
 
-| Wall time for 50 steps | Previous port | Optimized port |
+| Wall time for 50 steps | Initial port (`a9dda98`) | Earlier release (`be12eea`) |
 | :--- | ---: | ---: |
 | Moving-body queries | 2.41 s | 0.85 s |
 | Cloth pair search and refresh | 1.29 s | 1.13 s |
@@ -56,8 +56,26 @@ These profiles use the same first 50 steps of the two-layer stair climb with fiv
 
 The phase times are elapsed on the calling thread and include waiting for each phase. Contact filtering on Metal overlaps the CPU's elastic-force work inside the gradient phase. The last row before the total is the remaining step time, including network inference, device synchronization, state updates and trajectory copies.
 
-The optimized Metal search issues nearby queries together while preserving the pair order used for force accumulation. An expanded-distance check on the GPU filters physically separated pairs before the CPU evaluates contact forces. CPU workers own disjoint vertices during elastic-force accumulation and independent partial minima during projection. The full-run audit also compares the saved geometries for cloth intersections. [Timings, hashes and intersection counts](../benchmarks/two-layers-m1.json)
+The earlier release issues nearby queries together while preserving the pair order used for force accumulation. An expanded-distance check on the GPU filters physically separated pairs before the CPU evaluates contact forces. CPU workers own disjoint vertices during elastic-force accumulation and independent partial minima during projection. The full-run audit also compares the saved geometries for cloth intersections. [Timings, hashes and intersection counts](../benchmarks/two-layers-m1.json)
+
+### Current Metal solver
+
+Each step updates the moving-body planes on the CPU. The initial projection and all five cycles of force evaluation, network inference and motion projection run on Metal. The CPU reads the projection’s refresh flag and, when the cloth has exhausted its displacement budget, reads the candidate counts for a new pair list. The checks preserve the search radius as the garments move. Metal accumulates elastic and contact force terms in a deterministic vertex order.
+
+The first 50 steps were profiled separately on the same inputs. This diagnostic waits for each GPU phase so the table charges work to the phase that issued it. The full-sequence benchmark uses the regular scheduling. Early steps have different folds and numbers of nearby pairs from later steps.
+
+| Phase | First 50 steps | Mean per step | Share of profiled time |
+| :--- | ---: | ---: | ---: |
+| Moving-body queries on the CPU | 1.279 s | 25.6 ms | 28.4% |
+| Cloth pair search and refresh | 0.914 s | 18.3 ms | 20.3% |
+| Cloth projection excluding pair search | 0.233 s | 4.7 ms | 5.2% |
+| Force gradients | 0.378 s | 7.6 ms | 8.4% |
+| Learned network including the GPU wait | 1.663 s | 33.3 ms | 37.0% |
+| State updates, copies and other step work | 0.033 s | 0.7 ms | 0.7% |
+| **Total** | **4.500 s** | **90.0 ms** | **100%** |
+
+We also timed the same first 100 steps twice per version in one session, alternating in the order previous → Metal → Metal → previous. The previous release took 14.92 s and 14.93 s. The current solver took 8.74 s and 8.66 s. This comparison includes the first physics step in each fresh process. The full-sequence figures in the README are a single run per implementation. [Machine, full timings and trajectory hash](../benchmarks/two-layers-m1.json)
 
 ```sh
-uv run --locked --python 3.12 --extra garments python benchmarks/profile_two_layers.py --steps 50
+uv run --locked --python 3.12 --extra garments python benchmarks/profile_two_layers.py --backend metal --steps 50
 ```

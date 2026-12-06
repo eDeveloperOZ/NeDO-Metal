@@ -53,6 +53,7 @@ def main():
                         help="Verified input directory; downloaded on first use")
     layers.add_argument("--output", type=Path, default=Path("outputs/two-layers.mp4"))
     layers.add_argument("--iterations", type=int, choices=(5, 20), default=5)
+    layers.add_argument("--backend", choices=("metal", "hybrid"), default="metal")
     layers.add_argument("--steps", type=int, help="Run a prefix; default is the full sequence")
     args = parser.parse_args()
     if args.scene == "two-layers":
@@ -68,7 +69,7 @@ def main():
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=args.output.parent) as temp:
             rollout = Path(temp) / "rollout"
-            run(args.data, rollout, args.iterations, args.steps)
+            run(args.data, rollout, args.iterations, args.steps, args.backend)
             render(args.data, rollout, args.output)
         print(args.output)
         return

@@ -37,6 +37,7 @@ def initial_history(positions):
 class GraphBlock(nn.Module):
     def __init__(self, width):
         super().__init__()
+        self.neighbor_sum = None
         self.norm1 = nn.LayerNorm(width)
         self.projection = nn.Linear(width, width)
         self.norm2 = nn.LayerNorm(width)
@@ -45,8 +46,12 @@ class GraphBlock(nn.Module):
     def __call__(self, x, graph):
         indices, degree = graph
         norm = self.norm1(x)
-        padded = mx.concatenate([norm, mx.zeros_like(norm[:1])])
-        mean = padded[indices].sum(axis=1) / degree
+        if self.neighbor_sum is not None:
+            total = self.neighbor_sum(norm, indices, degree)
+        else:
+            padded = mx.concatenate([norm, mx.zeros_like(norm[:1])])
+            total = padded[indices].sum(axis=1)
+        mean = total / degree
         mean = mean.astype(x.dtype)
         x = x + self.projection(mean)
         return x + self.mlp[2](self.mlp[1](self.mlp[0](self.norm2(x))))

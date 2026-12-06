@@ -10,3 +10,9 @@ Truncate routines from the pinned NeDO release. The separation and truncation
 routines derive from Newton, Copyright (c) 2025-2026 The Newton Developers,
 under Apache-2.0. The example clothing and recorded body motion are downloaded
 separately from the authors' published data.
+
+The Metal hinge-angle evaluator independently implements the mathematical
+atan2f polynomial and coefficients documented by Eric Postpischil (July 2007)
+in Apple Libm, Source/Intel/atan2f.s. Its paired-float evaluation and software
+binary64 rounding are specific to this port.
+https://github.com/apple-oss-distributions/Libm/blob/17a5f9daa3f5679f7536b26f133b40cc078753c3/Source/Intel/atan2f.s
