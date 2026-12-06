@@ -40,3 +40,24 @@ uv run --locked --python 3.12 --extra verify --extra garments python -m pytest -
 ```
 
 The tests exercise Metal contact search, dynamic buffer growth, exclusion of incident primitives, and preservation of layer order when a proposed motion would push one sheet through another. The separate CGAL audit counts intersecting triangle pairs on the full saved trajectory. [Run and audit instructions](../examples/README.md#two-layers) · [Recorded results](../benchmarks/two-layers-m1.json)
+
+## Where the M1 spends its time
+
+These profiles use the same first 50 steps of the two-layer stair climb with five optimizer iterations. Both were collected on the same MacBook Pro, one after the other with the same profiling script. The full-sequence benchmark in the README runs without the profiler.
+
+| Wall time for 50 steps | Previous port | Optimized port |
+| :--- | ---: | ---: |
+| Moving-body queries | 2.41 s | 0.85 s |
+| Cloth pair search and refresh | 1.29 s | 1.13 s |
+| Cloth projection after separating out search | 2.49 s | 1.42 s |
+| Force gradients | 4.20 s | 1.61 s |
+| Network, synchronization and other step work | 2.67 s | 2.56 s |
+| **Total** | **13.06 s** | **7.56 s** |
+
+The phase times are elapsed on the calling thread and include waiting for each phase. Contact filtering on Metal overlaps the CPU's elastic-force work inside the gradient phase. The last row before the total is the remaining step time, including network inference, device synchronization, state updates and trajectory copies.
+
+The optimized Metal search issues nearby queries together while preserving the pair order used for force accumulation. An expanded-distance check on the GPU filters physically separated pairs before the CPU evaluates contact forces. CPU workers own disjoint vertices during elastic-force accumulation and independent partial minima during projection. The full-run audit also compares the saved geometries for cloth intersections. [Timings, hashes and intersection counts](../benchmarks/two-layers-m1.json)
+
+```sh
+uv run --locked --python 3.12 --extra garments python benchmarks/profile_two_layers.py --steps 50
+```

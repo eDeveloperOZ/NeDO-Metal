@@ -1,2 +1,2 @@
-I ran NeDO’s two-layer stair climb on my M1 MacBook Pro. At 5 iterations per step, my Metal + CPU port reached 0.62 effective FPS. The authors report 64.98 on an RTX 4090. Cloth intersected the body in 39 of 405 frames on the Mac. 13.47s video and code
+NeDO’s two-layer stair climb now runs 1.74× faster on my M1 MacBook Pro. Same 45,411 cloth triangles and 5 iterations per step. All 405 saved poses match. Effective FPS went from 0.62 to 1.08. The authors report 64.98 on an RTX 4090. Code and video
 https://github.com/eDeveloperOZ/NeDO-Metal-

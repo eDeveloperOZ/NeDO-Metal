@@ -7,12 +7,13 @@ import numpy as np
 
 _QUERY = mx.fast.metal_kernel(
     name="nedo_bvh_pairs",
-    input_names=["x", "ids", "order", "lo", "hi", "radius"],
+    input_names=["x", "ids", "order", "queries", "lo", "hi", "radius"],
     output_names=["counts", "hits"],
     header=Path(__file__).with_name("search.metal").read_text(),
     source="""
-    int i=thread_position_in_grid.x;
-    if(i>=N) return;
+    int lane_id=thread_position_in_grid.x;
+    if(lane_id>=N) return;
+    int i=queries[lane_id];
     int a=VT?i:ids[2*i], b=VT?i:ids[2*i+1];
     float3 p=at3(x,a), q=at3(x,b);
     float3 low=min(p,q)-radius[0], high=max(p,q)+radius[0];
@@ -81,6 +82,9 @@ class MetalPairs:
         self.cap = 32
         order = morton_order(initial[ids].mean(axis=1))
         self.order = mx.array(order)
+        # Neighboring lanes traverse similar BVH branches. Results still use the
+        # original query index and descending Morton traversal within each row.
+        self.queries = mx.array(morton_order(initial)) if vt else self.order
         ordered = mx.array(ids[order])
         padding = self.leaves - len(ids)
 
@@ -106,10 +110,21 @@ class MetalPairs:
         self.bounds = bounds
 
     def pairs(self, x, radius):
+        return tuple(np.asarray(v) for v in self.device_pairs(x, radius))
+
+    def device_pairs(self, x, radius):
         lo, hi = self.bounds(x)
         while True:
             counts, hits = _QUERY(
-                inputs=[x, self.ids, self.order, lo, hi, mx.array([radius])],
+                inputs=[
+                    x,
+                    self.ids,
+                    self.order,
+                    self.queries,
+                    lo,
+                    hi,
+                    mx.array([radius]),
+                ],
                 template=[
                     ("N", self.n),
                     ("VT", self.vt),
@@ -130,7 +145,7 @@ class MetalPairs:
             self.cap = 1 << (int(maximum.item()) - 1).bit_length()
         size = total.item()
         if not size:
-            return np.empty(0, np.int32), np.empty(0, np.int32)
+            return mx.zeros((0,), mx.int32), mx.zeros((0,), mx.int32)
         packed = _PACK(
             inputs=[counts, offset, hits],
             grid=(self.n, 1, 1),
@@ -139,4 +154,4 @@ class MetalPairs:
             output_dtypes=[mx.int32, mx.int32],
         )
         mx.eval(*packed)
-        return tuple(np.asarray(v) for v in packed)
+        return packed

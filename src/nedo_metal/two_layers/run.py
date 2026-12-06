@@ -1,6 +1,7 @@
 """Run the original Two layers sequence on an Apple Silicon Mac."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 from time import perf_counter
@@ -11,10 +12,15 @@ import warp as wp
 
 from ..network import load_optimizer, graph_neighbors, initial_history
 from .scene import load_sequence, DT
-from .collision import ContactSolver, QUERY_RADIUS, array
+from .collision import ContactSolver, CPU_WORKERS, QUERY_RADIUS, array
 
 
 def run(data, output, iterations=5, steps=None):
+    with ThreadPoolExecutor(max_workers=CPU_WORKERS) as workers:
+        return _run(data, output, iterations, steps, workers)
+
+
+def _run(data, output, iterations, steps, workers):
     scene = load_sequence(data)
     total = round(scene.times[-1] / DT)
     steps = total if steps is None else steps
@@ -23,7 +29,7 @@ def run(data, output, iterations=5, steps=None):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
     mx.set_default_device(mx.gpu)
-    geo = ContactSolver(scene)
+    geo = ContactSolver(scene, workers)
     network = load_optimizer()
     # The paper uses half precision for the network and float for simulation state.
     # Keep the original scale controller in float, matching upstream fused inference.

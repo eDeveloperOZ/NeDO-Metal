@@ -211,46 +211,31 @@ def elasticity_gradient(
     x: wp.array[wp.vec3], faces: wp.array2d[wp.int32], dm: wp.array3d[float], area: wp.array[float],
     hinges: wp.array2d[wp.int32], bending_weight: wp.array[float],
     mu: float, bulk: float, slope: float,
-    gradient: wp.array[wp.vec3],
+    rows: wp.array[int], lower: int, upper: int, gradient: wp.array[wp.vec3],
 ):
-    idx = wp.tid()
+    idx = rows[wp.tid()]
     if idx < faces.shape[0]:
         i, j, k = faces[idx, 0], faces[idx, 1], faces[idx, 2]
         _, g1, g2 = stretching(x[j] - x[i], x[k] - x[i],
             dm[idx, 0, 0], dm[idx, 1, 0], dm[idx, 0, 1], dm[idx, 1, 1],
             area[idx], mu, bulk, slope, False, True)
-        wp.atomic_add(gradient, i, -g1 - g2)
-        wp.atomic_add(gradient, j, g1)
-        wp.atomic_add(gradient, k, g2)
+        if lower <= i and i < upper:
+            wp.atomic_add(gradient, i, -g1 - g2)
+        if lower <= j and j < upper:
+            wp.atomic_add(gradient, j, g1)
+        if lower <= k and k < upper:
+            wp.atomic_add(gradient, k, g2)
     if idx < hinges.shape[0]:
         h0, h1, h2, h3 = hinges[idx, 0], hinges[idx, 1], hinges[idx, 2], hinges[idx, 3]
         _, gi, gj, gk, gl = bending(x[h0], x[h1], x[h2], x[h3], bending_weight[idx], False, True)
-        wp.atomic_add(gradient, h0, gi)
-        wp.atomic_add(gradient, h1, gj)
-        wp.atomic_add(gradient, h2, gk)
-        wp.atomic_add(gradient, h3, gl)
-
-
-@wp.kernel(module="unique", module_options={"enable_backward": False})
-def build_primitive_spheres(
-    x: wp.array[wp.vec3], faces: wp.array2d[wp.int32], edges: wp.array2d[wp.int32],
-    face_spheres: wp.array[wp.vec4], edge_spheres: wp.array[wp.vec4],
-):
-    idx = wp.tid()
-    if idx < face_spheres.shape[0]:
-        a, b, c = x[faces[idx, 0]], x[faces[idx, 1]], x[faces[idx, 2]]
-        lo = wp.min(a, wp.min(b, c))
-        hi = wp.max(a, wp.max(b, c))
-        center = 0.5 * (lo + hi)
-        r = wp.max(wp.length(a - center), wp.max(wp.length(b - center), wp.length(c - center)))
-        mag = wp.max(1.0, wp.max(wp.max(wp.abs(lo)), wp.max(wp.abs(hi))))
-        face_spheres[idx] = wp.vec4(center[0], center[1], center[2], r + 1.0e-5 * mag)
-    if idx < edge_spheres.shape[0]:
-        ea, eb = x[edges[idx, 0]], x[edges[idx, 1]]
-        ec = 0.5 * (ea + eb)
-        er = 0.5 * wp.length(eb - ea)
-        emag = wp.max(1.0, wp.max(wp.max(wp.abs(ea)), wp.max(wp.abs(eb))))
-        edge_spheres[idx] = wp.vec4(ec[0], ec[1], ec[2], er + 1.0e-5 * emag)
+        if lower <= h0 and h0 < upper:
+            wp.atomic_add(gradient, h0, gi)
+        if lower <= h1 and h1 < upper:
+            wp.atomic_add(gradient, h1, gj)
+        if lower <= h2 and h2 < upper:
+            wp.atomic_add(gradient, h2, gk)
+        if lower <= h3 and h3 < upper:
+            wp.atomic_add(gradient, h3, gl)
 
 
 @wp.func
@@ -268,61 +253,35 @@ def _scatter_contact_gradient(
             wp.atomic_add(gradient, ids[corner], weights[corner] * force)
 
 
-@wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
+@wp.kernel(module="unique", module_options={"enable_backward": False})
 def cloth_vt_gradient(
     x: wp.array[wp.vec3], current: wp.array[wp.vec3], faces: wp.array2d[wp.int32],
-    face_spheres: wp.array[wp.vec4],
     vertices: wp.array[wp.int32], face_ids: wp.array[wp.int32],
     radius: float, stiffness: float, friction: float, epsilon: float,
-    pair_counts: wp.array[int], stride: int, gradient: wp.array[wp.vec3],
+    gradient: wp.array[wp.vec3],
 ):
-    vertex_count = vertices.shape[0]
-    if pair_counts.shape[0] > 0:
-        vertex_count = int(pair_counts[0])
-    pair = wp.tid()
-    while pair < vertex_count:
-        v_id = int(vertices[pair])
-        face = int(face_ids[pair])
-        point = x[v_id]
-        fs = face_spheres[face]
-        dx, dy, dz = point[0] - fs[0], point[1] - fs[1], point[2] - fs[2]
-        r_lim = fs[3] + radius
-        if dx * dx + dy * dy + dz * dz <= r_lim * r_lim:
-            ids = wp.vec4i(v_id, faces[face, 0], faces[face, 1], faces[face, 2])
-            hit, separation, bary = _vt_cull_and_closest(point, x[ids[1]], x[ids[2]], x[ids[3]], radius)
-            if hit:
-                weights = wp.vec4(1.0, -bary[0], -bary[1], -bary[2])
-                _scatter_contact_gradient(
-                    separation, ids, weights, x, current,
-                    radius, stiffness, friction, epsilon, gradient)
-        pair += stride
+    row = wp.tid()
+    vertex, face = vertices[row], face_ids[row]
+    ids = wp.vec4i(vertex, faces[face, 0], faces[face, 1], faces[face, 2])
+    hit, separation, bary = _vt_cull_and_closest(x[vertex], x[ids[1]], x[ids[2]], x[ids[3]], radius)
+    if hit:
+        weights = wp.vec4(1.0, -bary[0], -bary[1], -bary[2])
+        _scatter_contact_gradient(separation, ids, weights, x, current,
+                                  radius, stiffness, friction, epsilon, gradient)
 
 
-@wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
+@wp.kernel(module="unique", module_options={"enable_backward": False})
 def cloth_ee_gradient(
     x: wp.array[wp.vec3], current: wp.array[wp.vec3], edges: wp.array2d[wp.int32],
-    edge_spheres: wp.array[wp.vec4],
     first_edges: wp.array[wp.int32], second_edges: wp.array[wp.int32],
     radius: float, stiffness: float, friction: float, epsilon: float, edge_epsilon: float,
-    pair_counts: wp.array[int], stride: int, gradient: wp.array[wp.vec3],
+    gradient: wp.array[wp.vec3],
 ):
-    edge_count = first_edges.shape[0]
-    if pair_counts.shape[0] > 0:
-        edge_count = int(pair_counts[1])
     row = wp.tid()
-    while row < edge_count:
-        first, second = int(first_edges[row]), int(second_edges[row])
-        s0 = edge_spheres[first]
-        s1 = edge_spheres[second]
-        dx, dy, dz = s0[0] - s1[0], s0[1] - s1[1], s0[2] - s1[2]
-        r_lim = s0[3] + s1[3] + radius
-        if dx * dx + dy * dy + dz * dz <= r_lim * r_lim:
-            ids = wp.vec4i(edges[first, 0], edges[first, 1], edges[second, 0], edges[second, 1])
-            hit, separation, st = _ee_cull_and_closest(
-                x[ids[0]], x[ids[1]], x[ids[2]], x[ids[3]], radius, edge_epsilon)
-            if hit:
-                weights = wp.vec4(1.0 - st[0], st[0], st[1] - 1.0, -st[1])
-                _scatter_contact_gradient(
-                    separation, ids, weights, x, current,
-                    radius, stiffness, friction, epsilon, gradient)
-        row += stride
+    first, second = first_edges[row], second_edges[row]
+    ids = wp.vec4i(edges[first, 0], edges[first, 1], edges[second, 0], edges[second, 1])
+    hit, separation, st = _ee_cull_and_closest(x[ids[0]], x[ids[1]], x[ids[2]], x[ids[3]], radius, edge_epsilon)
+    if hit:
+        weights = wp.vec4(1.0 - st[0], st[0], st[1] - 1.0, -st[1])
+        _scatter_contact_gradient(separation, ids, weights, x, current,
+                                  radius, stiffness, friction, epsilon, gradient)
