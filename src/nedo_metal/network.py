@@ -83,6 +83,15 @@ class Optimizer(nn.Module):
         self.direction_head = perceptron(width, width, 3)
         self.scale_head = perceptron(width, width, 3)
 
+    def encode(self, features, graph):
+        hidden = run_layers(self.input_encoder, features.astype(self.input_encoder[0].weight.dtype))
+        for block in self.blocks:
+            hidden = block(hidden, graph)
+        return self.output_norm(hidden)
+
+    def pool(self, hidden):
+        return hidden.astype(self.scale_head[0].weight.dtype).mean(axis=0, keepdims=True)
+
     def __call__(self, gradient, history, pinned, graph):
         prev_grad, prev_update, log_scale = history
         raw = mx.where(pinned[:, None], 0, gradient)
@@ -95,20 +104,17 @@ class Optimizer(nn.Module):
         channels = [raw / rms, mx.where(pinned[:, None], 0, prev_grad) / rms,
                     mx.where(pinned[:, None], 0, prev_update) / scale]
         features = 10 * mx.tanh(mx.concatenate(channels, axis=-1) / 10)
-        hidden = run_layers(self.input_encoder, features.astype(self.input_encoder[0].weight.dtype))
-        for block in self.blocks:
-            hidden = block(hidden, graph)
-        hidden = self.output_norm(hidden)
+        hidden = self.encode(features, graph)
         direction = mx.tanh(run_layers(self.direction_head, hidden))
-        pooled = hidden.astype(self.scale_head[0].weight.dtype).mean(axis=0, keepdims=True)
+        pooled = self.pool(hidden)
         control = run_layers(self.scale_head, pooled)
         log_scale = log_scale + (2 * mx.tanh(control / 2) - 1)
         update = mx.exp(log_scale) * direction.astype(log_scale.dtype)
         return update, (raw, update, log_scale)
 
 
-def load_optimizer():
-    model = Optimizer()
+def load_optimizer(model_type=Optimizer):
+    model = model_type()
     model.load_weights(str(WEIGHTS), strict=True)
     mx.eval(model.parameters())
     return model

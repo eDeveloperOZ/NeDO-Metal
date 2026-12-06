@@ -1,0 +1,235 @@
+{
+  "scene": "Two layers, five predictions captured from the first physical step",
+  "machine": {
+    "model": "MacBook Pro",
+    "chip": "Apple M1",
+    "unified_memory_gib": 16,
+    "macos": "27.2.1",
+    "python": "3.12.13",
+    "packages": {
+      "mlx": "0.32.5",
+      "mlx-metal": "0.32.5",
+      "warp-lang": "1.18.0",
+      "numpy": "2.5.5",
+      "libigl": "2.6.3"
+    },
+    "gpu_cores": 8
+  },
+  "previous_commit": "e349d1f989e5ca179ab1ff1c3ea256896b8aed69",
+  "mlx_replay": {
+    "clock": "Wall time for five completed calls. Same gradients, accepted history, graph and weights resident on GPU. Warm up and fence every call.",
+    "block_order": [
+      "original",
+      "optimized",
+      "optimized",
+      "original"
+    ],
+    "samples_per_block": 50,
+    "block_medians_ms": {
+      "previous": [
+        35.58212499774527,
+        35.41579149896279
+      ],
+      "optimized": [
+        31.327083488577046,
+        29.775207993225195
+      ]
+    },
+    "pooled_median_ms": {
+      "previous": 35.46252100204583,
+      "optimized": 30.447479512076825
+    },
+    "bit_identical_update_gradient_and_log_scale_on_all_five_calls": true
+  },
+  "webgpu_replay": {
+    "browser": "Chrome 157.0.8103.78 headless",
+    "adapter": "apple metal-3",
+    "source": "https://zhoujingyu.com/_astro/SimulationExamples.astro_astro_type_script_index_0_lang.BjV3vGyv.js",
+    "source_sha256": "ee870641db7fb58b21b22a985acf98579a3652d12b3d023ff1d5caba3782727e",
+    "method": "Same garment weights packed for shader-f16. RMS partials prepared ahead of timing as the browser solver normally produces them in its force pass. Original RMS finalizer through displacement proposal, with one queue wait per call and no rendering.",
+    "calls_per_sample": 5,
+    "samples_per_run": 32,
+    "median_ms": [
+      32.94999998807907,
+      35.30000001192093
+    ],
+    "component_errors_m_against_mlx": [
+      {
+        "max_abs_m": 6.696638592984527e-06,
+        "rms_m": 5.053143063721065e-07
+      },
+      {
+        "max_abs_m": 1.091383455786854e-05,
+        "rms_m": 7.011902112851618e-07
+      },
+      {
+        "max_abs_m": 2.8622045647352934e-05,
+        "rms_m": 1.4556460789919723e-06
+      },
+      {
+        "max_abs_m": 3.650016151368618e-05,
+        "rms_m": 2.952169858152496e-06
+      },
+      {
+        "max_abs_m": 2.4593144189566374e-05,
+        "rms_m": 1.9566962280888064e-06
+      }
+    ]
+  },
+  "isolated_stages": {
+    "method": "Median elapsed ms per five calls on real first-step activations. GPU synchronized after each isolated stage. For changed stages the first number is previous and the second is optimized. Stage times include extra fences and are not additive.",
+    "ms": {
+      "encoder": [
+        4.58379
+      ],
+      "first_norm_and_neighbors": [
+        5.89135,
+        3.94563
+      ],
+      "residual_and_second_norm": [
+        7.30515,
+        3.69206
+      ],
+      "expand_96_to_384": [
+        6.90106
+      ],
+      "gelu": [
+        5.82987
+      ],
+      "contract_384_to_96": [
+        7.8064
+      ],
+      "residual_and_output_norm": [
+        6.30415,
+        3.35594
+      ],
+      "scale_pool": [
+        4.23548,
+        2.58833
+      ],
+      "direction_head": [
+        5.11096
+      ]
+    }
+  },
+  "full_scene": {
+    "execution_order": [
+      "optimized",
+      "previous"
+    ],
+    "previous": {
+      "scene": "two-layers",
+      "backend": "metal",
+      "device": "Apple M1",
+      "vertices": 23059,
+      "triangles": 45411,
+      "body_triangles": 13776,
+      "iterations": 5,
+      "steps": 4040,
+      "dt": 0.0033333333333333335,
+      "query_radius_m": 0.007,
+      "simulation_seconds": 384.66241285786964,
+      "effective_fps": 2.1005431593820707,
+      "contact_refreshes": 10223,
+      "frame_stride": 10,
+      "first_step_seconds": 0.12897054199129343
+    },
+    "optimized": {
+      "scene": "two-layers",
+      "backend": "metal",
+      "device": "Apple M1",
+      "vertices": 23059,
+      "triangles": 45411,
+      "body_triangles": 13776,
+      "iterations": 5,
+      "steps": 4040,
+      "dt": 0.0033333333333333335,
+      "query_radius_m": 0.007,
+      "simulation_seconds": 358.77021056145895,
+      "effective_fps": 2.2521379317851307,
+      "contact_refreshes": 10223,
+      "frame_stride": 10,
+      "first_step_seconds": 0.11739870798191987
+    },
+    "equivalence": {
+      "validated_states": 405,
+      "bit_identical_states": 405,
+      "first_changed_state_index": null,
+      "max_vertex_distance_m": 0.0,
+      "rms_vertex_distance_m": 0.0,
+      "positions_npy_sha256": "68b6612bc5d8a332f2b28bd952c2dc6e2a25dd8a7ad6f85db6a5240d0403b171"
+    },
+    "intersection_audit": {
+      "frames": 405,
+      "frame_rate_hz": 30,
+      "categories": [
+        "self",
+        "layer",
+        "body"
+      ],
+      "mean_pairs_per_frame": [
+        0.0,
+        0.0,
+        1.2098765432098766
+      ],
+      "max_pairs_per_frame": [
+        0,
+        0,
+        84
+      ],
+      "frames_with_pairs": [
+        0,
+        0,
+        39
+      ]
+    }
+  },
+  "normal_100_steps": {
+    "order": [
+      "previous",
+      "optimized",
+      "optimized",
+      "previous"
+    ],
+    "seconds": {
+      "e349d1f": [
+        7.119091959088109,
+        7.28674803787726
+      ],
+      "optimized": [
+        6.739153872971656,
+        6.985646174871363
+      ]
+    }
+  },
+  "fenced_100_step_profile": {
+    "previous": {
+      "backend": "metal",
+      "steps": 100,
+      "iterations": 5,
+      "solver_seconds": 8.37227403887664,
+      "phase_seconds": {
+        "moving_body_queries": 0.8910244140000001,
+        "cloth_pair_search_and_refresh": 1.6642310820000001,
+        "cloth_projection_excluding_search": 0.7129389079999999,
+        "force_gradients": 1.03824001,
+        "network_including_device_sync": 3.904587289,
+        "other_step_work": 0.16125233587663956
+      }
+    },
+    "optimized": {
+      "backend": "metal",
+      "steps": 100,
+      "iterations": 5,
+      "solver_seconds": 8.488612201879732,
+      "phase_seconds": {
+        "moving_body_queries": 1.0184856260000001,
+        "cloth_pair_search_and_refresh": 1.8926073730000001,
+        "cloth_projection_excluding_search": 0.7802759240000001,
+        "force_gradients": 1.03679212,
+        "network_including_device_sync": 3.5782756680000003,
+        "other_step_work": 0.1821754908797324
+      }
+    }
+  }
+}

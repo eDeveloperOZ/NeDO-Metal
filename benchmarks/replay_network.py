@@ -16,11 +16,14 @@ from nedo_metal.two_layers.metal_solver import MetalSolver
 from nedo_metal.two_layers.run import run
 
 
-def measure(data, repeats):
+def capture_first_step(data):
     calls = []
+    edges = None
     advance = MetalSolver.advance
 
     def capture(solver, previous, inertia, history, predict, iterations):
+        nonlocal edges
+        edges = solver.edge_ids
         def record(gradient, state):
             mx.eval(gradient, *state)
             calls.append((predict, gradient, state))
@@ -32,6 +35,11 @@ def measure(data, repeats):
         with redirect_stdout(sys.stderr):
             run(data, Path(tmp) / "first-step", iterations=5, steps=1)
     assert len(calls) == 5
+    return calls, edges
+
+
+def measure(data, repeats):
+    calls, _ = capture_first_step(data)
 
     def replay():
         for predict, gradient, history in calls:

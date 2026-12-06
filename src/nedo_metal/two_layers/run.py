@@ -10,8 +10,9 @@ import mlx.core as mx
 import numpy as np
 import warp as wp
 
-from ..network import load_optimizer, graph_neighbors, initial_history
+from ..network import Optimizer, load_optimizer, graph_neighbors, initial_history
 from .scene import load_sequence, DT
+from .garment_network import GarmentOptimizer
 from .neighbors import neighbor_sum
 from .collision import ContactSolver, CPU_WORKERS, QUERY_RADIUS, array
 
@@ -39,15 +40,16 @@ def _run(data, output, iterations, steps, workers, backend):
     output.mkdir(parents=True, exist_ok=False)
     mx.set_default_device(mx.gpu)
     geo = solver(scene, workers)
-    network = load_optimizer()
+    network = load_optimizer(GarmentOptimizer if backend == "metal" else Optimizer)
     # The paper uses half precision for the network and float for simulation state.
     # Keep the original scale controller in float, matching upstream fused inference.
     for name in ("input_encoder", "blocks", "output_norm", "direction_head"):
         layers = getattr(network, name)
         for layer in layers if isinstance(layers, list) else [layers]:
             layer.set_dtype(mx.float16)
-    for block in network.blocks:
-        block.neighbor_sum = neighbor_sum
+    if backend == "hybrid":
+        for block in network.blocks:
+            block.neighbor_sum = neighbor_sum
     mx.eval(network.parameters())
     graph = graph_neighbors(geo.edge_ids, geo.n)
     pins = mx.zeros(geo.n, dtype=mx.bool_)

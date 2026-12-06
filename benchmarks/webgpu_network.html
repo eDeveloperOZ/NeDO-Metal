@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Two layers · WebGPU network replay</title></head>
+<body>
+<h1>Two layers network replay</h1><pre id="report">Preparing the GPU…</pre>
+<script type="module">
+import { t as pipelines, d as packWeights, u as toHalf } from "./official.js";
+
+async function measure() {
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter?.features.has("shader-f16")) throw Error("An FP16 WebGPU adapter is required");
+  const device = await adapter.requestDevice({
+    requiredFeatures: ["shader-f16"],
+    requiredLimits: {maxStorageBuffersPerShaderStage: Math.min(16, adapter.limits.maxStorageBuffersPerShaderStage)}
+  });
+  device.pushErrorScope("validation");
+  const pipe = await pipelines(device, "manipulation", true);
+  async function data(name) {
+    const response = await fetch("./data/" + name);
+    if (!response.ok) throw Error("Missing fixture " + name);
+    return response;
+  }
+  const binary = async name => (await data(name)).arrayBuffer();
+  const {vertices, calls} = await (await data("shape.json")).json();
+  const {STORAGE, UNIFORM, COPY_SRC, COPY_DST, MAP_READ} = GPUBufferUsage;
+  function buffer(value, usage = STORAGE | COPY_SRC | COPY_DST) {
+    const bytes = typeof value === "number" ? value : value.byteLength;
+    const result = device.createBuffer({size: Math.max(16, Math.ceil(bytes / 4) * 4), usage});
+    if (typeof value !== "number") device.queue.writeBuffer(result, 0, value);
+    return result;
+  }
+  function bind(pipeline, bindings) {
+    const entries = bindings.flatMap((b, i) => b ? [{binding: i, resource: {buffer: b}}] : []);
+    return device.createBindGroup({layout: pipeline.getBindGroupLayout(0), entries});
+  }
+  const tiles = Math.ceil(vertices / 16), groups = Math.ceil(vertices / 64);
+  const config = new Uint32Array(44);
+  config[0] = vertices;
+  config[7] = tiles;
+  const uniform = buffer(config, UNIFORM | COPY_DST);
+  const weights = buffer(toHalf(packWeights(new Float32Array(await binary("weights")))));
+  const ptr = buffer(await binary("ptr")), neighbors = buffer(await binary("src"));
+  const hidden = buffer(vertices * 96 * 2), norm = buffer(hidden.size), mean = buffer(hidden.size);
+  const direction = buffer(vertices * 12), pool = buffer(tiles * 96 * 4), fractions = buffer(vertices * 4);
+  const programs = [], predictions = [];
+  for (let i = 0; i < calls; i++) {
+    const grad = new Float32Array(await binary("grad" + i));
+    const prev = buffer(await binary("lastGrad" + i)), update = buffer(await binary("lastUpdate" + i));
+    const state = new Float32Array(28);
+    state.set(new Float32Array(await binary("scale" + i)), 4);
+    const scalars = buffer(state), output = buffer(vertices * 12);
+    // The browser solver produces these partials during its force pass.
+    // Prepare them outside timing and dispatch the original RMS finalizer.
+    const partial = new Float32Array(groups * 2);
+    for (let j = 0; j < groups; j++) {
+      const values = grad.subarray(j * 192, (j + 1) * 192);
+      let peak = 0, sum = 0;
+      for (const x of values) peak = Math.max(peak, Math.abs(x));
+      if (peak) for (const x of values) sum += (x / peak) ** 2;
+      partial.set([peak, sum], j * 2);
+    }
+    const stages = [
+      [pipe.pRmsFinalize, [uniform, scalars, null, buffer(partial)], 1],
+      [pipe.pNnEncode, [uniform, scalars, weights, buffer(grad), prev, update, hidden, norm], tiles],
+      [pipe.pNnCsrMean, [uniform, norm, ptr, neighbors, mean], Math.ceil(vertices / 4)],
+      [pipe.pNnBlockHeads, [uniform, weights, hidden, mean, direction, pool], tiles],
+      [pipe.pNnScale, [uniform, scalars, weights, pool], 1],
+      [pipe.pNnPropose, [uniform, scalars, direction, output, fractions], groups]
+    ];
+    programs.push(stages.map(([p, bindings, count]) => [p, bind(p, bindings), count]));
+    predictions.push([output, new Float32Array(await binary("ref" + i))]);
+  }
+  async function replay() {
+    for (const stages of programs) {
+      const encoder = device.createCommandEncoder(), pass = encoder.beginComputePass();
+      for (const [pipeline, bindings, count] of stages) {
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, bindings);
+        pass.dispatchWorkgroups(count);
+      }
+      pass.end();
+      device.queue.submit([encoder.finish()]);
+      await device.queue.onSubmittedWorkDone();
+    }
+  }
+  await replay();
+  const error = await device.popErrorScope();
+  if (error) throw Error(error.message);
+  const samples = [];
+  for (let i = 0; i < 32; i++) {
+    const t = performance.now();
+    await replay();
+    samples.push(performance.now() - t);
+  }
+  const errors = [];
+  for (const [output, ref] of predictions) {
+    const host = buffer(vertices * 12, MAP_READ | COPY_DST);
+    const encoder = device.createCommandEncoder();
+    encoder.copyBufferToBuffer(output, 0, host, 0, vertices * 12);
+    device.queue.submit([encoder.finish()]);
+    await host.mapAsync(GPUMapMode.READ);
+    const values = new Float32Array(host.getMappedRange());
+    let max = 0, sum = 0;
+    for (let i = 0; i < values.length; i++) {
+      const d = values[i] - ref[i];
+      if (!Number.isFinite(d)) throw Error("Nonfinite network output at component " + i);
+      max = Math.max(max, Math.abs(d));
+      sum += d * d;
+    }
+    errors.push({max_abs_m: max, rms_m: Math.sqrt(sum / values.length)});
+    host.unmap();
+  }
+  const sorted = samples.toSorted((a,b) => a-b);
+  return {adapter: adapter.info.vendor + " " + adapter.info.architecture, vertices, calls,
+    median_ms: (sorted[15] + sorted[16]) / 2, samples_ms: samples, component_errors: errors};
+}
+try {
+  document.querySelector("#report").textContent = JSON.stringify(await measure(), null, 2);
+} catch (e) {
+  document.querySelector("#report").textContent = String(e);
+}
+</script>
+</body>
+</html>

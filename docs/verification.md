@@ -113,3 +113,39 @@ To measure the learned updates alone, replay the first step’s five network inp
 ```sh
 uv run --locked --python 3.12 --extra garments python benchmarks/replay_network.py
 ```
+
+### Garment network on Metal and WebGPU
+
+All three network timings use the *Two layers* graph (23,059 vertices, 45,411 garment triangles), the garment checkpoint, and the actual gradient and accepted update history for each of the first step’s five predictions. Each call waits for GPU completion. Initial compilation, input preparation, rendering and collision handling are outside the clock. The earlier 36.52 ms M1 observation was a separate session. [Measurements, hardware and numerical checks](../benchmarks/two-layers-network-m1.json)
+
+| Implementation | Median wall time for five predictions |
+| :--- | ---: |
+| MLX at `e349d1f` | 35.46 ms |
+| Optimized MLX and Metal | 30.45 ms |
+| Authors’ WebGPU kernels on the same M1, two runs | 32.95 ms / 35.30 ms |
+
+The MLX trials used four alternating blocks of 50 samples, in the order previous, optimized, optimized, previous. The table uses the median of 100 samples per implementation. The browser trials each used 32 samples. The authors’ WGSL packs FP16 weights in blocks, processes 16 vertices in a workgroup, gathers neighbors through compressed sparse rows, and combines the graph block and direction head in one dispatch. Its WGSL GELU uses a polynomial approximation to the error function. The browser’s force pass normally supplies partial gradient norms. Our replay supplied those partials before timing and included the original RMS finalizer and final displacement proposal. The public demo ships different parameter values, so the replay packs the released garment checkpoint for both paths. The browser uses FP16 scale-head weights, while the MLX port keeps that head in float32. Across the five calls the largest absolute component difference between WebGPU and MLX was 3.65e-05 m. [Published WebGPU code](https://zhoujingyu.com/_astro/SimulationExamples.astro_astro_type_script_index_0_lang.BjV3vGyv.js)
+
+The optimized Metal path reads four adjacent channels together during graph aggregation, combines residual addition with layer normalization, and accumulates the half-precision hidden features directly into the FP32 scale pool. It retains MLX matrix products, the original activation functions, the summation order and the recurrent scale controller. The 96 → 384 → 96 MLP remains the most expensive group of layers. Each dense layer in that pair performs about 850 million multiply–accumulates per prediction. Isolated stage measurements below include a GPU fence after each call.
+
+| Stage, five calls | Previous | Optimized |
+| :--- | ---: | ---: |
+| First normalization and neighbor mean | 5.89 ms | 3.95 ms |
+| Graph residual and second normalization | 7.31 ms | 3.69 ms |
+| Output residual and normalization | 6.30 ms | 3.36 ms |
+| FP32 scale pool | 4.24 ms | 2.59 ms |
+| MLP expansion | 6.90 ms | Same operation |
+| MLP GELU | 5.83 ms | Same operation |
+| MLP contraction | 7.81 ms | Same operation |
+
+Two fresh 4,040-step rollouts on the M1 took 358.77 s with the new network and 384.66 s with the previous code. The optimized version ran first. The 405 saved position arrays and step indices match the reference, including the position file SHA-256. The independent CGAL audit counted zero garment self- or inter-layer crossings and 39 saved states with cloth–body crossings for the optimized trajectory. [Full benchmark](../benchmarks/two-layers-network-m1.json)
+
+To reproduce the isolated Metal measurement and export the same five calls to a browser fixture, run these commands from the repository root. Use a fresh output directory. The exporter verifies the SHA-256 of the authors’ pinned JavaScript bundle.
+
+```sh
+uv run --locked --python 3.12 --extra garments python benchmarks/replay_network.py --repeats 50
+uv run --locked --python 3.12 --extra garments python benchmarks/export_webgpu_network.py --output outputs/webgpu-network
+python3 -m http.server --bind 127.0.0.1 --directory outputs/webgpu-network 8765
+```
+
+Open `http://127.0.0.1:8765/` in a WebGPU browser with FP16 support on the same Mac. The page reports the adapter, the timing samples and the maximum and RMS component errors against the Metal predictions.

@@ -24,7 +24,7 @@
     "reference_hz": 60,
     "simulated_seconds": 13.466666666666667,
     "clock": "Accumulated elapsed wall time per synchronized physics step, including the first step and saved trajectory copies. Loading, initialization, progress logging and video encoding excluded.",
-    "gpu": "FP16 network, signed moving-body search on the refitted hierarchy, cloth pair search, gradients and motion projection.",
+    "gpu": "FP16 garment network with fused normalization, vectorized neighbor mean and FP32 pooling; signed body and cloth search, gradients and projection on Metal.",
     "cpu": "Refits moving-body bounds and assembles contact planes once per physics step. Ambiguous ray tests use Warp CPU. The host checks the cloth refresh flag and sizes rebuilt pair lists.",
     "precision": "FP16 neural layers. FP32 scale controller and physical state."
   },
@@ -39,11 +39,11 @@
     "steps": 4040,
     "dt": 0.0033333333333333335,
     "query_radius_m": 0.007,
-    "simulation_seconds": 390.8418978091795,
-    "effective_fps": 2.067332096505399,
+    "simulation_seconds": 358.77021056145895,
+    "effective_fps": 2.2521379317851307,
     "contact_refreshes": 10223,
     "frame_stride": 10,
-    "first_step_seconds": 0.34946812500129454
+    "first_step_seconds": 0.11739870798191987
   },
   "saved_frame_intersection_audit": {
     "frames": 405,
@@ -105,7 +105,7 @@
       "first_step_seconds": 1.777801541989902
     }
   },
-  "optimized_to_previous_speedup": 1.1207691468639596,
+  "optimized_to_previous_speedup": 1.0721693204569314,
   "saved_frame_equivalence": {
     "frames": 405,
     "bit_identical_float32_positions": true,
@@ -230,10 +230,30 @@
         "frame_stride": 10,
         "first_step_seconds": 0.15310908399987966
       }
+    },
+    {
+      "commit": "e349d1f989e5ca179ab1ff1c3ea256896b8aed69",
+      "measurement": {
+        "scene": "two-layers",
+        "backend": "metal",
+        "device": "Apple M1",
+        "vertices": 23059,
+        "triangles": 45411,
+        "body_triangles": 13776,
+        "iterations": 5,
+        "steps": 4040,
+        "dt": 0.0033333333333333335,
+        "query_radius_m": 0.007,
+        "simulation_seconds": 390.8418978091795,
+        "effective_fps": 2.067332096505399,
+        "contact_refreshes": 10223,
+        "frame_stride": 10,
+        "first_step_seconds": 0.34946812500129454
+      }
     }
   ],
-  "optimized_to_initial_speedup": 3.3495113722384864,
-  "m1_to_published_rtx_step_time_ratio": 31.41007922473154,
+  "optimized_to_initial_speedup": 3.648935566334762,
+  "m1_to_published_rtx_step_time_ratio": 28.832632326207,
   "contact_candidate_examples": [
     {
       "step": 200,
@@ -261,24 +281,6 @@
       "ece18f7": [
         8.743129870097619,
         8.657019335980294
-      ]
-    }
-  },
-  "controlled_100_step_runs": {
-    "order": [
-      "953f486",
-      "stackless",
-      "stackless",
-      "953f486"
-    ],
-    "seconds": {
-      "953f486": [
-        7.360407171014231,
-        7.397358419169905
-      ],
-      "stackless": [
-        6.858487085875822,
-        7.119613874092465
       ]
     }
   },
@@ -337,6 +339,34 @@
         "force_gradients": 1.026825211,
         "network_including_device_sync": 4.046951914,
         "other_step_work": 0.16968078073230508
+      }
+    },
+    "network_trial_e349d1f": {
+      "backend": "metal",
+      "steps": 100,
+      "iterations": 5,
+      "solver_seconds": 8.37227403887664,
+      "phase_seconds": {
+        "moving_body_queries": 0.8910244140000001,
+        "cloth_pair_search_and_refresh": 1.6642310820000001,
+        "cloth_projection_excluding_search": 0.7129389079999999,
+        "force_gradients": 1.03824001,
+        "network_including_device_sync": 3.904587289,
+        "other_step_work": 0.16125233587663956
+      }
+    },
+    "optimized_network": {
+      "backend": "metal",
+      "steps": 100,
+      "iterations": 5,
+      "solver_seconds": 8.488612201879732,
+      "phase_seconds": {
+        "moving_body_queries": 1.0184856260000001,
+        "cloth_pair_search_and_refresh": 1.8926073730000001,
+        "cloth_projection_excluding_search": 0.7802759240000001,
+        "force_gradients": 1.03679212,
+        "network_including_device_sync": 3.5782756680000003,
+        "other_step_work": 0.1821754908797324
       }
     }
   },
@@ -449,15 +479,6 @@
       ]
     }
   },
-  "network_replay_first_step": {
-    "device": "Apple M1",
-    "vertices": 23059,
-    "calls_per_sample": 5,
-    "samples": 50,
-    "median_ms_per_five_calls": 36.523416492855176,
-    "min_ms_per_five_calls": 33.32920899265446,
-    "max_ms_per_five_calls": 38.58545800903812
-  },
   "webgpu_manipulation_reference": {
     "url": "https://zhoujingyu.com/nedo/#manipulation",
     "browser": "Chrome 157.0.8103.78 headless",
@@ -539,5 +560,56 @@
         ]
       }
     }
+  },
+  "stackless_100_step_runs": {
+    "order": [
+      "953f486",
+      "stackless",
+      "stackless",
+      "953f486"
+    ],
+    "seconds": {
+      "953f486": [
+        7.360407171014231,
+        7.397358419169905
+      ],
+      "stackless": [
+        6.858487085875822,
+        7.119613874092465
+      ]
+    }
+  },
+  "controlled_100_step_runs": {
+    "order": [
+      "e349d1f",
+      "optimized",
+      "optimized",
+      "e349d1f"
+    ],
+    "seconds": {
+      "e349d1f": [
+        7.119091959088109,
+        7.28674803787726
+      ],
+      "optimized": [
+        6.739153872971656,
+        6.985646174871363
+      ]
+    }
+  },
+  "previous_network_replay_first_step": {
+    "device": "Apple M1",
+    "vertices": 23059,
+    "calls_per_sample": 5,
+    "samples": 50,
+    "median_ms_per_five_calls": 36.523416492855176,
+    "min_ms_per_five_calls": 33.32920899265446,
+    "max_ms_per_five_calls": 38.58545800903812
+  },
+  "network_replay_first_step": {
+    "calls_per_sample": 5,
+    "samples": 100,
+    "median_ms_per_five_calls": 30.447479512076825,
+    "details": "two-layers-network-m1.json"
   }
 }
