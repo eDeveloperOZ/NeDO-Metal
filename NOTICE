@@ -16,3 +16,10 @@ atan2f polynomial and coefficients documented by Eric Postpischil (July 2007)
 in Apple Libm, Source/Intel/atan2f.s. Its paired-float evaluation and software
 binary64 rounding are specific to this port.
 https://github.com/apple-oss-distributions/Libm/blob/17a5f9daa3f5679f7536b26f133b40cc078753c3/Source/Intel/atan2f.s
+
+The Metal moving-body query adapts the closest-point, BVH traversal and
+watertight ray tests in NVIDIA Warp 1.18.0 (native/intersect.h and mesh.h).
+Copyright (c) 2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Licensed under Apache-2.0. The port uses the refitted Warp hierarchy and
+delegates ambiguous ray intersections to the CPU reference.
+https://github.com/NVIDIA/warp/tree/v1.18.0/warp/native

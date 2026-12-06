@@ -24,8 +24,8 @@
     "reference_hz": 60,
     "simulated_seconds": 13.466666666666667,
     "clock": "Accumulated elapsed wall time per synchronized physics step, including the first step and saved trajectory copies. Loading, initialization, progress logging and video encoding excluded.",
-    "gpu": "FP16 network with fused neighbor reduction; Metal cloth pair search, gradients and motion projection for all five updates.",
-    "cpu": "Four workers update moving-body contact planes once per physics step. The host reads a refresh flag per projection and sizes rebuilt contact lists.",
+    "gpu": "FP16 network, signed moving-body search on the refitted hierarchy, cloth pair search, gradients and motion projection.",
+    "cpu": "Refits moving-body bounds and assembles contact planes once per physics step. Ambiguous ray tests use Warp CPU. The host checks the cloth refresh flag and sizes rebuilt pair lists.",
     "precision": "FP16 neural layers. FP32 scale controller and physical state."
   },
   "measurement": {
@@ -39,11 +39,11 @@
     "steps": 4040,
     "dt": 0.0033333333333333335,
     "query_radius_m": 0.007,
-    "simulation_seconds": 513.273832385923,
-    "effective_fps": 1.574208442000754,
+    "simulation_seconds": 438.043540366285,
+    "effective_fps": 1.844565495302963,
     "contact_refreshes": 10223,
     "frame_stride": 10,
-    "first_step_seconds": 0.4451656660239678
+    "first_step_seconds": 0.15310908399987966
   },
   "saved_frame_intersection_audit": {
     "frames": 405,
@@ -105,7 +105,7 @@
       "first_step_seconds": 1.777801541989902
     }
   },
-  "optimized_to_previous_speedup": 1.46265044132234,
+  "optimized_to_previous_speedup": 1.1717415852239976,
   "saved_frame_equivalence": {
     "frames": 405,
     "bit_identical_float32_positions": true,
@@ -136,7 +136,7 @@
         "network_synchronization_and_other_step_work": 2.5589126860840565
       }
     },
-    "metal": {
+    "ece18f7": {
       "backend": "metal",
       "steps": 50,
       "iterations": 5,
@@ -190,28 +190,30 @@
         "first_step_seconds": 0.21297662501456216,
         "backend": "hybrid"
       }
+    },
+    {
+      "commit": "ece18f7fa3fddc29a84d6d19f30f4a7a941bda0b",
+      "measurement": {
+        "scene": "two-layers",
+        "backend": "metal",
+        "device": "Apple M1",
+        "vertices": 23059,
+        "triangles": 45411,
+        "body_triangles": 13776,
+        "iterations": 5,
+        "steps": 4040,
+        "dt": 0.0033333333333333335,
+        "query_radius_m": 0.007,
+        "simulation_seconds": 513.273832385923,
+        "effective_fps": 1.574208442000754,
+        "contact_refreshes": 10223,
+        "frame_stride": 10,
+        "first_step_seconds": 0.4451656660239678
+      }
     }
   ],
-  "optimized_to_initial_speedup": 2.550547678173478,
-  "m1_to_published_rtx_step_time_ratio": 41.24934360822964,
-  "controlled_100_step_runs": {
-    "order": [
-      "be12eea",
-      "metal",
-      "metal",
-      "be12eea"
-    ],
-    "seconds": {
-      "be12eea": [
-        14.923754124116385,
-        14.932988207874587
-      ],
-      "metal": [
-        8.743129870097619,
-        8.657019335980294
-      ]
-    }
-  },
+  "optimized_to_initial_speedup": 2.9885827796123783,
+  "m1_to_published_rtx_step_time_ratio": 35.20344769563175,
   "contact_candidate_examples": [
     {
       "step": 200,
@@ -223,5 +225,162 @@
       "vertex_triangle": 61157,
       "edge_edge": 178202
     }
-  ]
+  ],
+  "historical_100_step_runs": {
+    "order": [
+      "be12eea",
+      "ece18f7",
+      "ece18f7",
+      "be12eea"
+    ],
+    "seconds": {
+      "be12eea": [
+        14.923754124116385,
+        14.932988207874587
+      ],
+      "ece18f7": [
+        8.743129870097619,
+        8.657019335980294
+      ]
+    }
+  },
+  "controlled_100_step_runs": {
+    "order": [
+      "ece18f7",
+      "body-metal",
+      "body-metal",
+      "ece18f7"
+    ],
+    "seconds": {
+      "ece18f7": [
+        8.43002883499139,
+        8.542313534067944
+      ],
+      "body-metal": [
+        7.595124335086439,
+        7.513396294933045
+      ]
+    }
+  },
+  "first_100_step_profiles": {
+    "ece18f7": {
+      "backend": "metal",
+      "steps": 100,
+      "iterations": 5,
+      "solver_seconds": 9.24622616887791,
+      "phase_seconds": {
+        "moving_body_queries": 2.574415337,
+        "cloth_pair_search_and_refresh": 1.7988080480000002,
+        "cloth_projection_excluding_search": 0.513130415,
+        "force_gradients": 0.833413162,
+        "network_including_device_sync": 3.445240837,
+        "other_step_work": 0.0812183698779112
+      }
+    },
+    "body-metal": {
+      "backend": "metal",
+      "steps": 100,
+      "iterations": 5,
+      "solver_seconds": 8.407036997115938,
+      "phase_seconds": {
+        "moving_body_queries": 0.860282422,
+        "cloth_pair_search_and_refresh": 1.924344376,
+        "cloth_projection_excluding_search": 0.729847533,
+        "force_gradients": 0.987274423,
+        "network_including_device_sync": 3.73981427,
+        "other_step_work": 0.16547397311593848
+      }
+    }
+  },
+  "archived_pose_body_queries": {
+    "method": "One warmed call per backend at each saved pose. Warp CPU then Metal search, including refit and contact-plane assembly. All 23,059 nearest face IDs and plane buffers compared at every pose; ambiguous rays use the Warp fallback.",
+    "saved_state_index": [
+      0,
+      10,
+      200,
+      310,
+      404
+    ],
+    "cpu_ms": [
+      16.26,
+      16.63,
+      22.95,
+      18.3,
+      18.31
+    ],
+    "metal_ms": [
+      4.41,
+      4.45,
+      5.56,
+      5.42,
+      5.4
+    ],
+    "fallback_vertices": [
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "different_face_ids": [
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "different_plane_components": [
+      0,
+      0,
+      0,
+      0,
+      0
+    ]
+  },
+  "edge_edge_pruning_experiment": {
+    "method": "Mean milliseconds per edge-edge candidate search, including refit and packing. Four saved states. Twelve warm queries per block, with baseline / trial / trial / baseline. Both versions returned identical ordered pairs. The trial discarded subtrees whose maximum original edge ID was <= the current query edge ID.",
+    "block_means_ms_by_saved_state": {
+      "0": {
+        "original": [
+          10.164184001041576,
+          9.819479164434597
+        ],
+        "extra_pruning": [
+          10.296107667575901,
+          10.617194415923828
+        ]
+      },
+      "100": {
+        "original": [
+          12.258166665560566,
+          12.076083333037483
+        ],
+        "extra_pruning": [
+          12.198416666554598,
+          12.456888835004065
+        ]
+      },
+      "250": {
+        "original": [
+          11.666864583579203,
+          12.893118083108371
+        ],
+        "extra_pruning": [
+          11.75917358341394,
+          11.193760416063014
+        ]
+      },
+      "404": {
+        "original": [
+          21.669791666984867,
+          22.327475666922208
+        ],
+        "extra_pruning": [
+          22.250475665108144,
+          23.027312498015817
+        ]
+      }
+    },
+    "adopted": false
+  }
 }

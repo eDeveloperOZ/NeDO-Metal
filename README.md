@@ -19,7 +19,7 @@ uv run --locked --python 3.12 --extra garments nedo-metal demo two-layers
 open outputs/two-layers.mp4
 ```
 
-The first run downloads the two original scene files (about 30 MiB), checks their SHA-256 hashes and caches them under `outputs/nedo-examples/two-layers/`. The command prints solver progress before encoding the video. Allow about 9 minutes for the full solve on a base M1. For a quick installation check, append `--steps 30 --output outputs/preview.mp4` to the simulation command.
+The first run downloads the two original scene files (about 30 MiB), checks their SHA-256 hashes and caches them under `outputs/nedo-examples/two-layers/`. The command prints solver progress before encoding the video. Allow about 7 minutes for the full solve on a base M1. For a quick installation check, append `--steps 30 --output outputs/preview.mp4` to the simulation command.
 
 ## Same scene on Apple M1 and RTX 4090
 
@@ -27,15 +27,16 @@ All runs use the original two-layer stair climb, 45,411 garment triangles, a 1/3
 
 | Implementation | Average solver time per step | Effective FPS |
 | :--- | ---: | ---: |
-| Apple M1 · Metal cloth solver (default) | **127.05 ms** | **1.57** |
+| Apple M1 · Metal cloth and moving-body search (default) | **108.43 ms** | **1.84** |
+| Apple M1 · CPU moving-body search (`ece18f7`) | 127.05 ms | 1.57 |
 | Apple M1 · hybrid solver | 162.69 ms | 1.23 |
 | Apple M1 · previous release (`be12eea`) | 185.83 ms | 1.08 |
 | Apple M1 · initial two-layer port | 324.04 ms | 0.62 |
 | NVIDIA RTX 4090 · reported by the authors | **3.08 ms** | **64.98** |
 
-On this MacBook Pro the full solve went from **12 min 31 s** in the previous release to **8 min 33 s** (1.46× faster, 2.55× faster than the initial port). All 405 saved cloth states match bit for bit. Each M1 step still takes **41× as long** as the published RTX 4090 average. Each M1 entry is one full run, including the first step, device waits and trajectory copies. Loading, geometry setup and video encoding are excluded. At 60 effective FPS one second of simulated motion takes one second to compute.
+On this MacBook Pro, moving the signed body search to Metal reduced the full solve from **8 min 33 s** to **7 min 18 s** (1.17× faster). All 405 saved cloth states match bit for bit. Each M1 step takes **35.2× as long** as the published RTX 4090 average. Each M1 entry is one full run, including the first step, device waits and trajectory copies. Loading, geometry setup and video encoding are excluded. At 60 effective FPS one second of simulated motion takes one second to compute.
 
-**Why the gap persists.** The M1 runs the five cloth updates on its integrated GPU. It queries the moving body on the CPU once per step and checks whether to rebuild nearby cloth pairs during each update. The authors compiled the network and captured the iterative solver in a CUDA Graph on a dedicated RTX 4090. Both runs use the same garment resolution. Their timings combine hardware throughput, contact workload and implementation costs. Local testing used the M1. [Hardware comparison and CUDA reproduction instructions](docs/hardware-comparison.md) · [M1 phase timings](docs/verification.md#where-the-m1-spends-its-time) · [Measurements](benchmarks/two-layers-m1.json) · [Comparison card](assets/hardware-comparison.png)
+**Why the gap persists.** The M1 runs the five cloth updates on its integrated GPU. Metal also finds the closest body triangle for each cloth vertex. The CPU refits body bounds and assembles moving contact planes. In the first 100 profiled steps the moving-body stage fell from 25.74 to 8.60 ms per step. The learned network still took 37.40 ms and garment pair search took 19.24 ms per step. The authors compiled the network and captured the iterative solver in a CUDA Graph on a dedicated RTX 4090. Both runs use the same garment resolution. Their timings combine hardware throughput, contact workload and implementation costs. Local testing used the M1. [Hardware comparison and CUDA reproduction instructions](docs/hardware-comparison.md) · [M1 phase timings](docs/verification.md#where-the-m1-spends-its-time) · [Measurements](benchmarks/two-layers-m1.json) · [Comparison card](assets/hardware-comparison.png)
 
 **Contact quality.** Across 405 saved M1 states, the intersection audit found zero intersecting triangle pairs within either garment or between garments. Cloth intersected the body in **39 of 405 states**, averaging **1.21 intersecting pairs per state** across the full sequence (peak 84). The jacket slips from the shoulders toward the elbows near the end of the M1 video. The authors report zero intersecting pairs in all three categories on the RTX 4090. [Audit code](benchmarks/audit_two_layers.py) · [Verification details](docs/verification.md)
 

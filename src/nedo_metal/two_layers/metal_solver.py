@@ -4,6 +4,7 @@ import mlx.core as mx
 import numpy as np
 
 from . import resident_dat
+from .body_query import BodyQuery
 from .collision import BodyContacts, GAMMA, QUERY_RADIUS
 from .gpu_forces import DeviceForces
 from .metal_search import MetalPairs
@@ -14,6 +15,7 @@ class MetalSolver(BodyContacts):
     def __init__(self, scene, workers=None):
         super().__init__(scene, workers)
         edges, hinges, weights, dm, area, mass = rest_geometry(scene)
+        self.body_query = BodyQuery(self.mesh, scene.body_faces, scene.positions)
         self.edge_ids = edges
         self.force = DeviceForces(scene, edges, hinges, weights, dm, area, mass)
         self.vertex_face = MetalPairs(scene.faces, scene.positions, True)

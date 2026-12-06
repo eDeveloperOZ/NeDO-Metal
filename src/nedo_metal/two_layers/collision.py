@@ -64,6 +64,8 @@ class BodyContacts:
         self.mesh = wp.Mesh(self.body, array(scene.body_faces.reshape(-1), int))
         self.hint = array(np.full(self.n, -1, np.int32), int)
         self.planes = [empty((self.n, 1), wp.vec3) for _ in range(3)]
+        self.body_query = None
+        self.no_candidates = empty(0, wp.vec4)
         self.refreshes = 0
         if workers:
             wp.load_module(module=broadphase, device="cpu")
@@ -80,6 +82,15 @@ class BodyContacts:
         self.mesh.refit()
         previous = array(body_now, wp.vec3)
 
+        candidates = (
+            array(
+                np.asarray(self.body_query(x.numpy(), body_next, self.hint.numpy())),
+                wp.vec4,
+            )
+            if self.body_query and self.body_query.supported
+            else None
+        )
+
         def query(bounds):
             start, stop = bounds
             launch(
@@ -92,6 +103,9 @@ class BodyContacts:
                     self.body_faces,
                     self.mesh.id,
                     self.hint[start:stop],
+                    candidates[start:stop]
+                    if candidates is not None
+                    else self.no_candidates,
                     *(plane[start:stop] for plane in self.planes),
                 ],
             )

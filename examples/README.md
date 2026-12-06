@@ -15,7 +15,7 @@ open outputs/outfit.mp4
 
 The output directory contains cloth vertex positions in metres (`positions.npy`), their physics step indices (`steps.npy`) and the solver timing (`result.json`). States include both endpoints. The MP4 shows the 404 intervals between them at 30 FPS. To inspect a short prefix, add `--steps 300` to the solver command for one simulated second.
 
-The default `--backend metal` runs cloth forces, learned updates and motion projection on the GPU. The moving-body query runs once per physics step on four CPU workers. Use `--backend hybrid` to reproduce the implementation that computes hinge angles and narrow contact decisions on the CPU. Both options work with the demo and standalone solver.
+The default `--backend metal` runs cloth forces, learned updates and motion projection on the GPU. Once per physics step the CPU refits the moving body’s bounding boxes, Metal finds the closest triangle and tests which side of the body each cloth vertex occupies, and the CPU assembles the moving contact planes. Ambiguous ray hits use the Warp CPU reference. Use `--backend hybrid` to reproduce the implementation that computes hinge angles and narrow contact decisions on the CPU. Both options work with the demo and standalone solver.
 
 Count intersecting triangle pairs on the saved geometry with libigl and CGAL. The check covers both garments and the animated body at every saved time.
 
