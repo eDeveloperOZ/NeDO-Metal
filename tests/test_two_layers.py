@@ -21,7 +21,8 @@ def test_vt_search_grows_capacity_without_dropping_pairs():
     search = MetalPairs(faces, vertices, True)
     vertices = mx.array(vertices)
     src, dst = search.pairs(vertices, 0.008)
-    np.testing.assert_array_equal(np.sort(dst[src == 0]), np.arange(40))
+    # A full right-first traversal emits the real leaves in reverse Morton order.
+    np.testing.assert_array_equal(dst[src == 0], np.asarray(search.order)[::-1])
     assert not np.any(np.any(faces[dst] == src[:, None], axis=1))
 
 

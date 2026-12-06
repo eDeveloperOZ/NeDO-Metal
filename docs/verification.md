@@ -101,3 +101,15 @@ The regression test checks signed contact, face choice and contact planes on a d
 ```sh
 uv run --locked --python 3.12 --extra garments python benchmarks/profile_two_layers.py --backend metal --steps 100
 ```
+
+### Stackless cloth pair search
+
+The cloth BVH uses binary heap indices. The Metal query descends the right child first and computes the next unvisited left sibling from the trailing zero bits of the current node index. This removes the per-thread traversal stack and preserves the order of the output pairs. All four tested poses returned identical ordered pairs for both vertex–triangle and edge–edge searches. All 405 saved states of the full run matched the prior file byte for byte. [Search implementation](../src/nedo_metal/two_layers/metal_search.py) · [Per-pose measurements](../benchmarks/two-layers-m1.json)
+
+Fresh processes ran the first 100 steps on the same M1 in the order previous, current, current, previous. The previous version took 7.36 s and 7.40 s. The new version took 6.86 s and 7.12 s. In separate runs with a fence after each profiled phase, garment pair search took 22.15 ms per step before and 17.17 ms after the change.
+
+To measure the learned updates alone, replay the first step’s five network inputs. The benchmark warms the compiled model once and synchronizes each prediction.
+
+```sh
+uv run --locked --python 3.12 --extra garments python benchmarks/replay_network.py
+```

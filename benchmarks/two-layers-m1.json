@@ -39,11 +39,11 @@
     "steps": 4040,
     "dt": 0.0033333333333333335,
     "query_radius_m": 0.007,
-    "simulation_seconds": 438.043540366285,
-    "effective_fps": 1.844565495302963,
+    "simulation_seconds": 390.8418978091795,
+    "effective_fps": 2.067332096505399,
     "contact_refreshes": 10223,
     "frame_stride": 10,
-    "first_step_seconds": 0.15310908399987966
+    "first_step_seconds": 0.34946812500129454
   },
   "saved_frame_intersection_audit": {
     "frames": 405,
@@ -105,7 +105,7 @@
       "first_step_seconds": 1.777801541989902
     }
   },
-  "optimized_to_previous_speedup": 1.1717415852239976,
+  "optimized_to_previous_speedup": 1.1207691468639596,
   "saved_frame_equivalence": {
     "frames": 405,
     "bit_identical_float32_positions": true,
@@ -210,10 +210,30 @@
         "frame_stride": 10,
         "first_step_seconds": 0.4451656660239678
       }
+    },
+    {
+      "commit": "953f4860b52ab0cfd8dab218099b046d04bb0feb",
+      "measurement": {
+        "scene": "two-layers",
+        "backend": "metal",
+        "device": "Apple M1",
+        "vertices": 23059,
+        "triangles": 45411,
+        "body_triangles": 13776,
+        "iterations": 5,
+        "steps": 4040,
+        "dt": 0.0033333333333333335,
+        "query_radius_m": 0.007,
+        "simulation_seconds": 438.043540366285,
+        "effective_fps": 1.844565495302963,
+        "contact_refreshes": 10223,
+        "frame_stride": 10,
+        "first_step_seconds": 0.15310908399987966
+      }
     }
   ],
-  "optimized_to_initial_speedup": 2.9885827796123783,
-  "m1_to_published_rtx_step_time_ratio": 35.20344769563175,
+  "optimized_to_initial_speedup": 3.3495113722384864,
+  "m1_to_published_rtx_step_time_ratio": 31.41007922473154,
   "contact_candidate_examples": [
     {
       "step": 200,
@@ -246,19 +266,19 @@
   },
   "controlled_100_step_runs": {
     "order": [
-      "ece18f7",
-      "body-metal",
-      "body-metal",
-      "ece18f7"
+      "953f486",
+      "stackless",
+      "stackless",
+      "953f486"
     ],
     "seconds": {
-      "ece18f7": [
-        8.43002883499139,
-        8.542313534067944
+      "953f486": [
+        7.360407171014231,
+        7.397358419169905
       ],
-      "body-metal": [
-        7.595124335086439,
-        7.513396294933045
+      "stackless": [
+        6.858487085875822,
+        7.119613874092465
       ]
     }
   },
@@ -289,6 +309,34 @@
         "force_gradients": 0.987274423,
         "network_including_device_sync": 3.73981427,
         "other_step_work": 0.16547397311593848
+      }
+    },
+    "stackless_trial_953f486": {
+      "backend": "metal",
+      "steps": 100,
+      "iterations": 5,
+      "solver_seconds": 9.022468164912425,
+      "phase_seconds": {
+        "moving_body_queries": 0.9947214630000001,
+        "cloth_pair_search_and_refresh": 2.215434536,
+        "cloth_projection_excluding_search": 0.713053597,
+        "force_gradients": 1.016421909,
+        "network_including_device_sync": 3.903516036,
+        "other_step_work": 0.17932062391242454
+      }
+    },
+    "stackless": {
+      "backend": "metal",
+      "steps": 100,
+      "iterations": 5,
+      "solver_seconds": 8.686725331732305,
+      "phase_seconds": {
+        "moving_body_queries": 0.966462586,
+        "cloth_pair_search_and_refresh": 1.7168663780000002,
+        "cloth_projection_excluding_search": 0.759938462,
+        "force_gradients": 1.026825211,
+        "network_including_device_sync": 4.046951914,
+        "other_step_work": 0.16968078073230508
       }
     }
   },
@@ -382,5 +430,114 @@
       }
     },
     "adopted": false
+  },
+  "body_query_100_step_runs": {
+    "order": [
+      "ece18f7",
+      "body-metal",
+      "body-metal",
+      "ece18f7"
+    ],
+    "seconds": {
+      "ece18f7": [
+        8.43002883499139,
+        8.542313534067944
+      ],
+      "body-metal": [
+        7.595124335086439,
+        7.513396294933045
+      ]
+    }
+  },
+  "network_replay_first_step": {
+    "device": "Apple M1",
+    "vertices": 23059,
+    "calls_per_sample": 5,
+    "samples": 50,
+    "median_ms_per_five_calls": 36.523416492855176,
+    "min_ms_per_five_calls": 33.32920899265446,
+    "max_ms_per_five_calls": 38.58545800903812
+  },
+  "webgpu_manipulation_reference": {
+    "url": "https://zhoujingyu.com/nedo/#manipulation",
+    "browser": "Chrome 157.0.8103.78 headless",
+    "adapter": "Apple M1 / metal-3 / FP16",
+    "vertices": 3000,
+    "triangles": 5887,
+    "iterations": 5,
+    "method": "Default untouched shirt on the table. Browser HUD sampled at two-second wall-clock intervals after startup. Includes rendering and normal demo scheduling.",
+    "samples": [
+      {
+        "wall_seconds": 0.0,
+        "hud_simulated_seconds": 0.94,
+        "hud_ms_per_step": 7.12
+      },
+      {
+        "wall_seconds": 2.002,
+        "hud_simulated_seconds": 1.87,
+        "hud_ms_per_step": 7.17
+      },
+      {
+        "wall_seconds": 4.004,
+        "hud_simulated_seconds": 2.8,
+        "hud_ms_per_step": 7.29
+      },
+      {
+        "wall_seconds": 6.006,
+        "hud_simulated_seconds": 3.73,
+        "hud_ms_per_step": 7.2
+      }
+    ]
+  },
+  "cloth_pair_traversal": {
+    "method": "Median of four timed blocks per variant, each block ten synchronized pair searches including refit and packing. Variants alternated on four saved states. Ordered candidate arrays matched exactly.",
+    "saved_state_indices": [
+      0,
+      100,
+      250,
+      404
+    ],
+    "ms_per_search": {
+      "edge_edge": {
+        "stack": [
+          10.54,
+          12.16,
+          11.63,
+          22.23
+        ],
+        "stored_skip": [
+          9.13,
+          10.43,
+          9.92,
+          20.95
+        ],
+        "implicit_skip": [
+          8.19,
+          9.3,
+          8.93,
+          15.96
+        ]
+      },
+      "vertex_triangle": {
+        "stack": [
+          5.4,
+          6.0,
+          5.3,
+          9.61
+        ],
+        "stored_skip": [
+          4.31,
+          5.0,
+          4.61,
+          8.16
+        ],
+        "implicit_skip": [
+          4.21,
+          4.29,
+          4.13,
+          7.06
+        ]
+      }
+    }
   }
 }

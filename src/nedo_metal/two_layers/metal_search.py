@@ -17,12 +17,18 @@ _QUERY = mx.fast.metal_kernel(
     int a=VT?i:ids[2*i], b=VT?i:ids[2*i+1];
     float3 p=at3(x,a), q=at3(x,b);
     float3 low=min(p,q)-radius[0], high=max(p,q)+radius[0];
-    int stack[32],top=1,count=0;
-    stack[0]=1;
-    while(top) {
-        int node=stack[--top];
+    int next = 1, count = 0;
+    while (next != 0) {
+        int node = next;
+        // Heap indices end in 0 for left children and 1 for right children.
+        // After this subtree, climb past completed left children and visit
+        // the left sibling of the first right ancestor. At the root this is 0.
+        next = (node >> ctz(uint(node))) - 1;
         if(any(at3(lo,node)>high) || any(at3(hi,node)<low)) continue;
-        if(node<LEAVES) {stack[top++]=node*2;stack[top++]=node*2+1;continue;}
+        if (node < LEAVES) {
+            next = 2 * node + 1;
+            continue;
+        }
         int leaf=node-LEAVES;
         if(leaf>=order_shape[0]) continue;
         int j=order[leaf];
