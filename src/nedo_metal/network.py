@@ -1,14 +1,15 @@
 """Single-mesh MLX port of the NeDO learned optimizer (see NOTICE)."""
 
 import math
-from pathlib import Path
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from .config import data_file
 
-WEIGHTS = Path(__file__).parent / "weights" / "nedo.safetensors"
+
+WEIGHTS = data_file("checkpoints/nedo.safetensors")
 
 
 def graph_neighbors(edges, vertices):

@@ -6,7 +6,8 @@ from time import perf_counter
 import mlx.core as mx
 import numpy as np
 
-from .cloth import DT, ITERATIONS, hanging_cloth
+from .cloth import DT, hanging_cloth
+from .config import read_example
 from .network import load_optimizer
 from .render import render_video
 from .solver import simulate
@@ -27,21 +28,27 @@ def validate_rollout(frames, cloth):
             "lowest_center_of_mass_y_m": float(center_y.min())}
 
 
+def run_example(config=None):
+    if not mx.metal.is_available():
+        raise RuntimeError("An Apple GPU with Metal support is required")
+    mx.set_default_device(mx.gpu)
+    settings = read_example(config)
+    cloth = hanging_cloth(settings.grid_size)
+    frames, elapsed = simulate(cloth, load_optimizer(), settings.steps, settings.iterations)
+    metrics = {"device": mx.device_info()["device_name"], "vertices": len(cloth.rest),
+               "steps": len(frames) - 1, "dt": DT, "iterations_per_step": settings.iterations,
+               "simulation_seconds": elapsed, **validate_rollout(frames, cloth)}
+    return frames, np.asarray(cloth.faces), np.asarray(cloth.pinned), metrics
+
+
 def main():
     parser = argparse.ArgumentParser(description="Simulate cloth using NeDO on Apple Silicon")
     demo = parser.add_subparsers(dest="command", required=True).add_parser("demo")
     demo.add_argument("scene", choices=["hanging-cloth"])
     demo.add_argument("--output", type=Path, default=Path("outputs/hanging-cloth.mp4"))
     args = parser.parse_args()
-    if not mx.metal.is_available():
-        parser.error("An Apple GPU with Metal support is required")
-    mx.set_default_device(mx.gpu)
-    cloth = hanging_cloth()
-    frames, elapsed = simulate(cloth, load_optimizer())
-    metrics = validate_rollout(frames, cloth)
+    frames, faces, pins, metrics = run_example()
     started = perf_counter()
-    render_video(frames, np.asarray(cloth.faces), np.asarray(cloth.pinned), args.output)
-    print(json.dumps({"device": mx.device_info()["device_name"], "vertices": len(cloth.rest),
-                      "steps": len(frames) - 1, "dt": DT, "iterations_per_step": ITERATIONS,
-                      "simulation_seconds": elapsed, "render_seconds": perf_counter() - started,
-                      **metrics, "output": str(args.output)}, indent=2))
+    render_video(frames, faces, pins, args.output)
+    print(json.dumps({**metrics, "render_seconds": perf_counter() - started,
+                      "output": str(args.output)}, indent=2))

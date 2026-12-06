@@ -1,0 +1,46 @@
+{
+  "device": "Apple M1",
+  "memory_bytes": 17179869184,
+  "macOS": "27.2.1",
+  "python": "3.12.13",
+  "mlx": "0.32.5",
+  "scene": "hanging-cloth",
+  "triangles": 512,
+  "vertices": 289,
+  "steps": 300,
+  "dt": 0.0033333333333333335,
+  "warmup_runs_per_budget": 1,
+  "reference_hz": 60,
+  "results": [
+    {
+      "iterations": 5,
+      "wall_seconds": [
+        1.2978663749818224,
+        1.2397848750115372,
+        1.2393780830025207
+      ],
+      "median_seconds": 1.2397848750115372,
+      "effective_fps_60hz": 48.39549280631582
+    },
+    {
+      "iterations": 20,
+      "wall_seconds": [
+        4.542361291998532,
+        4.572195832995931,
+        4.5892119579948485
+      ],
+      "median_seconds": 4.572195832995931,
+      "effective_fps_60hz": 13.122797489775282
+    },
+    {
+      "iterations": 30,
+      "wall_seconds": [
+        6.808593667024979,
+        6.773930958996061,
+        6.75408445802168
+      ],
+      "median_seconds": 6.773930958996061,
+      "effective_fps_60hz": 8.857486201614961
+    }
+  ]
+}

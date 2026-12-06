@@ -1,0 +1,4 @@
+base_config: ../../config.yaml
+scene: hanging-cloth
+grid_size: 17
+steps: 300

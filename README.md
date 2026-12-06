@@ -1,94 +1,57 @@
 # NeDO-Metal
 
-Run the pretrained Neural Deformable Optimizer on an Apple GPU. The first scene
-releases a horizontal, one-metre cloth sheet with two adjacent corners pinned.
+**Run a learned cloth solver on your Mac.** Two pins hold one edge of a sheet. Release it, and a 113,574-parameter graph network uses the energy gradient to move each vertex. The simulation below ran locally on a 16 GB Apple M1 using MLX and the authors’ pretrained weights.
 
-[Watch the one-second M1 simulation (MP4)](examples/hanging-cloth.mp4)
+An independent Apple Silicon port of **Neural Deformable Optimizer** by **Jingyu Zhou, Chenyang Zhou, Junjie Cao, Miles Macklin, and Anka He Chen**. [Original paper](https://zhoujingyu.com/nedo.pdf) · [Research project](https://zhoujingyu.com/nedo/) · [Original implementation](https://github.com/zhojyu/nedo)
 
-## Measured on Apple M1
+https://github.com/user-attachments/assets/4c6e43a3-d7d3-4996-9bcd-6a287a675605
 
-With 16 GB unified memory, macOS 27.2.1, Python 3.12.13, MLX 0.32.5 and
-PyTorch 2.15.0 (verification only), one run of 300 time steps / 9,000 neural
-iterations took **6.82 s** plus **0.27 s** for rendering and encoding. This
-run used the local MLX shader cache. The anchors moved **0 m**. The center of
-mass reached **−0.854 m** and ended at **−0.287 m** relative to release.
-The output contains 30 H.264 frames at 800 × 640. These are single-run wall
-times, including synchronization; final coordinates can vary slightly on GPU.
+*One simulated second, played at natural speed. The red dots mark the two fixed corners. The default 30-iteration solve took a median 6.77 seconds on the M1.* [Download the MP4](assets/hanging-cloth.mp4)
 
-All four physics tests passed. In the 32-step recurrent network check the
-largest absolute differences were 3.97e-7 m for a proposed update and 1.24e-5
-for log scale. All 30 network calls in the demo's first time step passed the
-same mixed absolute/relative tolerance.
+## Try it on your Mac
 
-## Run
-
-On an Apple Silicon Mac with a macOS version supported by MLX and Python 3.12:
+You need an Apple Silicon Mac running macOS 14 or later and `uv`. If you use Homebrew, install it with `brew install uv`. The command below sets up Python 3.12 and the project environment. The weights and video encoder come with the install.
 
 ```sh
 git clone https://github.com/eDeveloperOZ/NeDO-Metal- NeDO-Metal
 cd NeDO-Metal
-uv venv --python 3.12
-source .venv/bin/activate
-uv pip install -e .
-nedo-metal demo hanging-cloth
+uv run --locked --python 3.12 nedo-metal demo hanging-cloth
 open outputs/hanging-cloth.mp4
 ```
 
-The wheel includes the converted pretrained weights and the video encoder is
-provided by imageio-ffmpeg. The demo runs offline after installation. Use
-`--output path/to/cloth.mp4` to choose a destination. The JSON printed after
-encoding includes GPU device, solver time, rendering time, maximum anchor drift
-and the mass-weighted center height. The solver time includes the first MLX
-compilation, device synchronization and copying the trajectory to the host.
+The terminal prints solver time, video encoding time, anchor drift and the final height of the cloth’s center of mass. To change the grid or save the trajectory for analysis, see the [example guide](examples/README.md).
 
-## Simulation
+## Apple M1 and NVIDIA RTX 4090
 
-The cloth has 289 vertices, 512 triangles and 0.2 kg total mass. The two corners along the back of the square are pinned. Each of the 300 implicit Euler steps
-lasts 1/300 s. Each step runs 30 pretrained graph-network iterations in float32.
-MLX differentiates the original membrane and signed-dihedral bending energies.
-Gravity acts along negative Y. The network sees the current gradient, previous
-gradient and previous accepted update. The solver retains history across steps
-and restores the anchors after every update. The result is rendered from a fixed
-camera at 30 frames per second. This milestone models contact-free cloth.
-Collision detection, DAT and coupling to rigid bodies are future milestones.
+Both sets of results use a **1/300 s physics step**. The table uses the paper’s **effective FPS** metric throughout. A value of 60 means one simulated second takes one wall-clock second. The MP4 plays at 30 FPS independently of solver speed.
 
-## Reproduce the checks
+| Scene and evidence | 5 iterations per step | 20 iterations per step |
+| :--- | ---: | ---: |
+| **Apple M1 · measured here** · 512-triangle hanging sheet, two anchors, contact disabled | **48.40** effective FPS | **13.12** effective FPS |
+| **NVIDIA RTX 4090 · authors’ result** · 45.4k-triangle two-layer outfit, cloth and body contact | **64.98** effective FPS | **28.40** effective FPS |
 
-The verification extra supplies PyTorch for the original CPU network. Run the
-following from the activated environment and the NeDO-Metal checkout:
+**How to read the comparison.** The rows match the time step, iteration budgets and units. Mesh size, contact handling and inference precision differ. A hardware speed ratio would require running the same scene and settings on both devices. The paper uses FP16 network inference with FP32 physical state. This port uses FP32 throughout. [Paper, Tables 1 and 4 and implementation appendix](https://zhoujingyu.com/nedo.pdf) · [Authors’ results](https://zhoujingyu.com/nedo/#:~:text=Intersection%20and%20performance%20on%20Two%20layers)
+
+The M1 numbers are medians of three one-second runs after one full warm-up per budget, including device synchronization and trajectory copies. Rendering and encoding are timed separately. At the default **30 iterations**, the median was **6.77 s** or **8.86 effective FPS**. [Individual timings and environment](benchmarks/apple-m1.json) · [Benchmark script](benchmarks/hanging_cloth.py) · [Comparison card (PNG)](assets/hardware-comparison.png)
 
 ```sh
-uv pip install -e '.[verify]'
-python -m pytest -q
-git clone https://github.com/zhojyu/nedo ../nedo-upstream
-git -C ../nedo-upstream checkout ef77a7c9738d705e24c7d5644e4ef968ea6f485a
-python tools/check_parity.py ../nedo-upstream
+uv run --locked --python 3.12 python benchmarks/hanging_cloth.py
 ```
 
-The parity check loads the original network and state modules directly from the
-pinned checkout. It compares all 24 parameter tensors exactly, replays the first 30 optimizer
-calls on the demo mesh with identical inputs, then compares two independent
-16-iteration histories on small free and partially pinned meshes, including
-zero gradients. Absolute tolerance is 1e-6 and relative tolerance is 1e-4.
-The physics tests check each elastic energy gradient against centered finite
-differences, run a short release and verify a fully pinned mesh stays fixed for 300 steps. The full demo checks every frame for finite
-coordinates and exact pin positions and checks the center of mass after release.
+## Inside the repository
 
-To regenerate the bundled weights:
+| Path | Contents |
+| :--- | :--- |
+| [src/nedo_metal/](src/nedo_metal/) | MLX graph network, cloth energies, implicit Euler solver and renderer |
+| [checkpoints/](checkpoints/) | Original trained parameters converted to safetensors |
+| [examples/](examples/) | Runnable scene configuration and a guide to changing it |
+| [config.yaml](config.yaml) | Shared solver defaults |
+| [infer.py](infer.py) · [render.py](render.py) | Save a trajectory, then render it separately |
+| [assets/](assets/) · [benchmarks/](benchmarks/) | Recorded demo, comparison graphic and timing data |
+| [tests/](tests/) · [tools/](tools/) | Physics checks, PyTorch parity and weight conversion |
 
-```sh
-python tools/convert_weights.py ../nedo-upstream/checkpoints/2026-12-05.pt nedo_metal/weights/nedo.safetensors
-```
+This release implements contact-free cloth with fixed anchors. The upstream research also covers contact, DAT and volumetric bodies. [Numerical checks and scope](docs/verification.md)
 
-The converter verifies the SHA-256 of the original checkpoint and preserves
-the parameter names, shapes and float32 bytes. The source, pretrained model and
-cloth equations are credited in [NOTICE](NOTICE). See the
-[NeDO project](https://zhoujingyu.com/nedo/) and [upstream implementation](https://github.com/zhojyu/nedo).
+## Research credits
 
-A separate raw-network stress probe can be enabled with `--include-all-pinned`.
-On the M1, feeding a fully pinned mesh through the network repeatedly exceeds
-the above tolerance at iteration 13. After 16 iterations, the largest absolute
-difference in the unused proposed displacement was 2.68e-5 m. A fully pinned
-mesh has no degrees of freedom, so the simulator returns its fixed trajectory
-directly. The probe retains the original tolerances and exits with a failure
-when they are exceeded.
+**Jingyu Zhou and Chenyang Zhou contributed equally. Junjie Cao and Anka He Chen are the corresponding authors.** The research is a collaboration between Dalian University of Technology and NVIDIA. The original team designed NeDO, trained the checkpoint and published the RTX 4090 measurements. This port adapts their optimizer and cloth equations to MLX. [Paper (PDF)](https://zhoujingyu.com/nedo.pdf) · [Project and citation](https://zhoujingyu.com/nedo/) · [Source and checkpoint](https://github.com/zhojyu/nedo/tree/ef77a7c9738d705e24c7d5644e4ef968ea6f485a) · [License](LICENSE) · [Attribution](NOTICE)
