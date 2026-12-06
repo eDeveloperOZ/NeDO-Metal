@@ -1,2 +1,0 @@
-NeDO’s two-layer stair climb on my base M1 now takes 127.0 ms/step, down from 185.8. All 405 saved poses match. Same 45,411 cloth triangles and 5 iterations as the paper, which reports 3.08 ms/step on an RTX 4090. Code and 13.5s video
-https://github.com/eDeveloperOZ/NeDO-Metal-
