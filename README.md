@@ -13,7 +13,7 @@ https://github.com/user-attachments/assets/e87f2f1a-cafb-4858-a94d-4c9704aebd4b
 Use an Apple Silicon Mac, macOS 14 or later and [uv](https://docs.astral.sh/uv/). With Homebrew, install uv with `brew install uv`.
 
 ```sh
-git clone https://github.com/eDeveloperOZ/NeDO-Metal- NeDO-Metal
+git clone https://github.com/eDeveloperOZ/NeDO-Metal
 cd NeDO-Metal
 uv run --locked --python 3.12 --extra garments nedo-metal demo two-layers
 open outputs/two-layers.mp4
@@ -41,7 +41,7 @@ On this MacBook Pro the full solve went from **12 min 31 s** in the previous rel
 
 ## Share a run from your Mac
 
-Contributions and benchmark reports are welcome. To compare your Mac with the M1 result, run the full two-layer sequence with five iterations using the standalone solver. Open an issue with your chip model, GPU core count, memory, macOS version, Git commit and the generated `result.json`. [Run instructions](examples/README.md#two-layers) · [Open an issue](https://github.com/eDeveloperOZ/NeDO-Metal-/issues/new)
+Contributions and benchmark reports are welcome. To compare your Mac with the M1 result, run the full two-layer sequence with five iterations using the standalone solver. Open an issue with your chip model, GPU core count, memory, macOS version, Git commit and the generated `result.json`. [Run instructions](examples/README.md#two-layers) · [Open an issue](https://github.com/eDeveloperOZ/NeDO-Metal/issues/new)
 
 ## Inside the repository
 
