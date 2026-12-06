@@ -1,0 +1,6 @@
+NeDO-Metal implements the learned optimizer and contact-free cloth equations from
+Neural Deformable Optimizer by Jingyu Zhou, Chenyang Zhou, Junjie Cao, Miles
+Macklin, and Anka He Chen. Upstream code and pretrained parameters:
+https://github.com/zhojyu/nedo at ef77a7c9738d705e24c7d5644e4ef968ea6f485a
+(Apache License 2.0). This independent port adapts the network and equations for
+Apple MLX and repackages the 2026-12-05 checkpoint as float32 safetensors.
