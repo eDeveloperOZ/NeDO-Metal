@@ -1,0 +1,131 @@
+"""Run the original Two layers sequence on an Apple Silicon Mac."""
+
+import argparse
+import json
+from pathlib import Path
+from time import perf_counter
+
+import mlx.core as mx
+import numpy as np
+import warp as wp
+
+from ..network import load_optimizer, graph_neighbors, initial_history
+from .scene import load_sequence, DT
+from .collision import ContactSolver, QUERY_RADIUS, array
+
+
+def run(data, output, iterations=5, steps=None):
+    scene = load_sequence(data)
+    total = round(scene.times[-1] / DT)
+    steps = total if steps is None else steps
+    if not 1 <= steps <= total or iterations not in (5, 20):
+        raise ValueError("Use a valid sequence length and 5 or 20 iterations")
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=False)
+    mx.set_default_device(mx.gpu)
+    geo = ContactSolver(scene)
+    network = load_optimizer()
+    # The paper uses half precision for the network and float for simulation state.
+    # Keep the original scale controller in float, matching upstream fused inference.
+    for name in ("input_encoder", "blocks", "output_norm", "direction_head"):
+        layers = getattr(network, name)
+        for layer in layers if isinstance(layers, list) else [layers]:
+            layer.set_dtype(mx.float16)
+    mx.eval(network.parameters())
+    graph = graph_neighbors(geo.edge_ids, geo.n)
+    pins = mx.zeros(geo.n, dtype=mx.bool_)
+
+    @mx.compile
+    def predict(g, hist):
+        u, (raw, _, scale) = network(g, hist, pins, graph)
+        return u, raw, scale
+
+    x, v = scene.positions.copy(), scene.velocities.copy()
+    hist = initial_history(mx.array(x))
+    body = scene.body_at(0)
+    saved_steps = np.unique(np.r_[np.arange(0, steps + 1, 10), steps])
+    frames = np.lib.format.open_memmap(
+        output / "positions.npy",
+        mode="w+",
+        dtype=np.float32,
+        shape=(len(saved_steps), geo.n, 3),
+    )
+    frames[0] = x
+    np.save(output / "steps.npy", saved_steps)
+    frame_index = 0
+    timings = []
+    for step in range(1, steps + 1):
+        start = perf_counter()
+        bnext = scene.body_at(step)
+        prev = array(x, wp.vec3)
+        inertial = array(x + DT * v, wp.vec3)
+        geo.prepare_body(prev, body, bnext)
+        candidate = geo.project(prev, wp.clone(inertial))
+        for _ in range(iterations):
+            grad = geo.gradient(candidate, inertial, prev)
+            update, raw, scale = predict(mx.array(grad), hist)
+            mx.eval(update, raw, scale)
+            orig = candidate.numpy()
+            candidate = geo.project(
+                candidate, array(orig + np.asarray(update), wp.vec3)
+            )
+            hist = (raw, mx.array(candidate.numpy() - orig), scale)
+        nxt = candidate.numpy().copy()
+        if not np.isfinite(nxt).all():
+            raise FloatingPointError(f"Nonfinite cloth state at step {step}")
+        v = (nxt - x) / DT
+        x, body = nxt, bnext
+        if step % 10 == 0 or step == steps:
+            frame_index += 1
+            frames[frame_index] = x
+        timings.append(perf_counter() - start)
+        if step == 1 or step == steps or step % 100 == 0:
+            progress = dict(
+                step=step,
+                saved_frames=frame_index + 1,
+                iterations=iterations,
+                seconds=sum(timings),
+                total_steps=steps,
+            )
+            tmp = output / "progress.tmp"
+            frames.flush()
+            tmp.write_text(json.dumps(progress))
+            tmp.replace(output / "progress.json")
+            print(
+                f"step {step}/{steps}, {sum(timings):.2f}s, {geo.nvt} VT, {geo.nee} EE",
+                flush=True,
+            )
+    elapsed = sum(timings)
+    report = dict(
+        scene="two-layers",
+        device=mx.device_info()["device_name"],
+        vertices=geo.n,
+        triangles=len(scene.faces),
+        body_triangles=len(scene.body_faces),
+        iterations=iterations,
+        steps=steps,
+        dt=DT,
+        query_radius_m=QUERY_RADIUS,
+        simulation_seconds=elapsed,
+        effective_fps=60 * steps * DT / elapsed,
+        contact_refreshes=geo.refreshes,
+        frame_stride=10,
+        first_step_seconds=timings[0],
+    )
+    frames.flush()
+    (output / "result.json").write_text(json.dumps(report, indent=2) + "\n")
+    print(json.dumps(report, indent=2), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--iterations", type=int, choices=(5, 20), default=5)
+    parser.add_argument("--steps", type=int)
+    args = parser.parse_args()
+    run(args.data, args.output, args.iterations, args.steps)
+
+
+if __name__ == "__main__":
+    main()

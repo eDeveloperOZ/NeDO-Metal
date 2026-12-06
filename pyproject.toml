@@ -12,6 +12,8 @@ license = "Apache-2.0"
 dependencies = ["mlx>=0.30", "numpy>=2", "pillow>=11", "imageio-ffmpeg>=0.6", "PyYAML>=6"]
 
 [project.optional-dependencies]
+garments = ["warp-lang==1.18.0"]
+intersections = ["libigl==2.6.3"]
 verify = ["pytest>=8", "torch>=2.6", "safetensors>=0.5"]
 
 [project.scripts]

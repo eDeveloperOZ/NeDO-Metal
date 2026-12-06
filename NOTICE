@@ -1,6 +1,12 @@
-NeDO-Metal implements the learned optimizer and contact-free cloth equations from
+NeDO-Metal implements the learned optimizer and cloth equations from
 Neural Deformable Optimizer by Jingyu Zhou, Chenyang Zhou, Junjie Cao, Miles
 Macklin, and Anka He Chen. Upstream code and pretrained parameters:
 https://github.com/zhojyu/nedo at ef77a7c9738d705e24c7d5644e4ef968ea6f485a
 (Apache License 2.0). This independent port adapts the network and equations for
 Apple MLX and repackages the 2026-12-05 checkpoint as float32 safetensors.
+
+The two-layer solver adapts contact, friction, elasticity and Divide and
+Truncate routines from the pinned NeDO release. The separation and truncation
+routines derive from Newton, Copyright (c) 2025-2026 The Newton Developers,
+under Apache-2.0. The example clothing and recorded body motion are downloaded
+separately from the authors' published data.

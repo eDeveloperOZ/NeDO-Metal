@@ -47,6 +47,7 @@ class GraphBlock(nn.Module):
         norm = self.norm1(x)
         padded = mx.concatenate([norm, mx.zeros_like(norm[:1])])
         mean = padded[indices].sum(axis=1) / degree
+        mean = mean.astype(x.dtype)
         x = x + self.projection(mean)
         return x + self.mlp[2](self.mlp[1](self.mlp[0](self.norm2(x))))
 
@@ -89,14 +90,15 @@ class Optimizer(nn.Module):
         channels = [raw / rms, mx.where(pinned[:, None], 0, prev_grad) / rms,
                     mx.where(pinned[:, None], 0, prev_update) / scale]
         features = 10 * mx.tanh(mx.concatenate(channels, axis=-1) / 10)
-        hidden = run_layers(self.input_encoder, features)
+        hidden = run_layers(self.input_encoder, features.astype(self.input_encoder[0].weight.dtype))
         for block in self.blocks:
             hidden = block(hidden, graph)
         hidden = self.output_norm(hidden)
         direction = mx.tanh(run_layers(self.direction_head, hidden))
-        control = run_layers(self.scale_head, hidden.mean(axis=0, keepdims=True))
+        pooled = hidden.astype(self.scale_head[0].weight.dtype).mean(axis=0, keepdims=True)
+        control = run_layers(self.scale_head, pooled)
         log_scale = log_scale + (2 * mx.tanh(control / 2) - 1)
-        update = mx.exp(log_scale) * direction
+        update = mx.exp(log_scale) * direction.astype(log_scale.dtype)
         return update, (raw, update, log_scale)
 
 

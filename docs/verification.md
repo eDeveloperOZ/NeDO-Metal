@@ -1,5 +1,7 @@
 # Numerical verification
 
+## Hanging cloth and network parity
+
 The MLX optimizer uses the original 24 parameter tensors. At each iteration it reads the current gradient and its history, proposes a displacement, then records the displacement accepted after restoring the two anchors. The implicit Euler objective contains inertia, gravity, triangle stretching and signed-dihedral bending.
 
 Run the physics tests and compare against the pinned, unmodified PyTorch CPU network:
@@ -24,3 +26,17 @@ uv run --locked --python 3.12 --extra verify python tools/convert_weights.py ../
 ```
 
 The converter verifies the original SHA-256 and preserves the float32 values, tensor names and shapes. [Original checkpoint and code](https://github.com/zhojyu/nedo/tree/ef77a7c9738d705e24c7d5644e4ef968ea6f485a)
+
+## Two layers
+
+The solver loads the released body motion, rest and initial garment mesh, initial velocities, and faces. It interpolates the body at 300 Hz. Both garment components are free. The network predicts a displacement for each cloth vertex, then the contact projection clips the proposed motion. The next prediction uses the accepted displacement in its recurrent history. The garment network uses half-precision neural layers, a float32 scale controller and float32 physical state.
+
+The public optimizer pools features over the whole cloth graph. This port follows that released checkpoint implementation. The paper describes independent per-object scale control and a fused GPU solver, which can change both the trajectory and timing. [Released network](https://github.com/zhojyu/nedo/blob/ef77a7c9738d705e24c7d5644e4ef968ea6f485a/nedo/nn/network.py) · [Paper, implementation appendix](https://zhoujingyu.com/nedo.pdf)
+
+For the garment checks, include both test and simulation dependencies.
+
+```sh
+uv run --locked --python 3.12 --extra verify --extra garments python -m pytest -q
+```
+
+The tests exercise Metal contact search, dynamic buffer growth, exclusion of incident primitives, and preservation of layer order when a proposed motion would push one sheet through another. The separate CGAL audit counts intersecting triangle pairs on the full saved trajectory. [Run and audit instructions](../examples/README.md#two-layers) · [Recorded results](../benchmarks/two-layers-m1.json)

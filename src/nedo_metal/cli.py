@@ -2,6 +2,7 @@ import argparse
 import json
 from pathlib import Path
 from time import perf_counter
+from tempfile import TemporaryDirectory
 
 import mlx.core as mx
 import numpy as np
@@ -44,9 +45,33 @@ def run_example(config=None):
 def main():
     parser = argparse.ArgumentParser(description="Simulate cloth using NeDO on Apple Silicon")
     demo = parser.add_subparsers(dest="command", required=True).add_parser("demo")
-    demo.add_argument("scene", choices=["hanging-cloth"])
-    demo.add_argument("--output", type=Path, default=Path("outputs/hanging-cloth.mp4"))
+    scenes = demo.add_subparsers(dest="scene", required=True)
+    sheet = scenes.add_parser("hanging-cloth")
+    sheet.add_argument("--output", type=Path, default=Path("outputs/hanging-cloth.mp4"))
+    layers = scenes.add_parser("two-layers", help="Run the authors' full stair-climbing sequence")
+    layers.add_argument("--data", type=Path, default=Path("outputs/nedo-examples/two-layers"),
+                        help="Verified input directory; downloaded on first use")
+    layers.add_argument("--output", type=Path, default=Path("outputs/two-layers.mp4"))
+    layers.add_argument("--iterations", type=int, choices=(5, 20), default=5)
+    layers.add_argument("--steps", type=int, help="Run a prefix; default is the full sequence")
     args = parser.parse_args()
+    if args.scene == "two-layers":
+        try:
+            from .two_layers.run import run
+            from .two_layers.render import render
+        except ModuleNotFoundError as error:
+            if error.name != "warp":
+                raise
+            parser.error("Run with garment support using: uv run --extra garments nedo-metal demo two-layers")
+        from .two_layers.fetch import fetch
+        fetch(args.data)
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=args.output.parent) as temp:
+            rollout = Path(temp) / "rollout"
+            run(args.data, rollout, args.iterations, args.steps)
+            render(args.data, rollout, args.output)
+        print(args.output)
+        return
     frames, faces, pins, metrics = run_example()
     started = perf_counter()
     render_video(frames, faces, pins, args.output)

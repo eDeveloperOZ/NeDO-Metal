@@ -1,57 +1,52 @@
 # NeDO-Metal
 
-**Run a learned cloth solver on your Mac.** Two pins hold one edge of a sheet. Release it, and a 113,574-parameter graph network uses the energy gradient to move each vertex. The simulation below ran locally on a 16 GB Apple M1 using MLX and the authors’ pretrained weights.
+**A jacket over a dress, simulated on an Apple M1.** As the character climbs and descends the stairs, both garments respond to gravity, the moving body and each other. The body motion comes from the authors’ data. NeDO-Metal computes the motion of all 23,059 cloth vertices from the initial outfit and the pretrained optimizer.
 
-An independent Apple Silicon port of **Neural Deformable Optimizer** by **Jingyu Zhou, Chenyang Zhou, Junjie Cao, Miles Macklin, and Anka He Chen**. [Original paper](https://zhoujingyu.com/nedo.pdf) · [Research project](https://zhoujingyu.com/nedo/) · [Original implementation](https://github.com/zhojyu/nedo)
+This is an independent Apple Silicon port of **Neural Deformable Optimizer** by **Jingyu Zhou, Chenyang Zhou, Junjie Cao, Miles Macklin, and Anka He Chen**. The sequence is *Two layers* from Figure 21 of their paper. [Paper (PDF)](https://zhoujingyu.com/nedo.pdf) · [Research project](https://zhoujingyu.com/nedo/) · [Original implementation](https://github.com/zhojyu/nedo)
 
-https://github.com/user-attachments/assets/4c6e43a3-d7d3-4996-9bcd-6a287a675605
+https://github.com/user-attachments/assets/e87f2f1a-cafb-4858-a94d-4c9704aebd4b
 
-*One simulated second, played at natural speed. The red dots mark the two fixed corners. The default 30-iteration solve took a median 6.77 seconds on the M1.* [Download the MP4](assets/hanging-cloth.mp4)
+*The full M1 rollout at natural speed, with a second view of the garments. 13.47 seconds · 720p · 30 FPS.* [Download the MP4](assets/two-layers.mp4)
 
 ## Try it on your Mac
 
-You need an Apple Silicon Mac running macOS 14 or later and `uv`. If you use Homebrew, install it with `brew install uv`. The command below sets up Python 3.12 and the project environment. The weights and video encoder come with the install.
+Use an Apple Silicon Mac, macOS 14 or later and [uv](https://docs.astral.sh/uv/). With Homebrew, install uv with `brew install uv`.
 
 ```sh
 git clone https://github.com/eDeveloperOZ/NeDO-Metal- NeDO-Metal
 cd NeDO-Metal
-uv run --locked --python 3.12 nedo-metal demo hanging-cloth
-open outputs/hanging-cloth.mp4
+uv run --locked --python 3.12 --extra garments nedo-metal demo two-layers
+open outputs/two-layers.mp4
 ```
 
-The terminal prints solver time, video encoding time, anchor drift and the final height of the cloth’s center of mass. To change the grid or save the trajectory for analysis, see the [example guide](examples/README.md).
+The first run downloads the two original scene files (about 30 MiB), checks their SHA-256 hashes and caches them under `outputs/nedo-examples/two-layers/`. The command prints solver progress before encoding the video. Allow about 22 minutes for the full solve on a base M1. For a quick installation check, append `--steps 30 --output outputs/preview.mp4` to the simulation command.
 
-## Apple M1 and NVIDIA RTX 4090
+## Same scene on Apple M1 and RTX 4090
 
-Both sets of results use a **1/300 s physics step**. The table uses the paper’s **effective FPS** metric throughout. A value of 60 means one simulated second takes one wall-clock second. The MP4 plays at 30 FPS independently of solver speed.
+Both rows use the original two-layer stair climb, 45,411 garment triangles, a 1/300 s time step, five learned updates per step and the paper’s 7 mm contact search radius. The M1 row covers the full 4,040-step public sequence. The RTX 4090 figures come from the authors’ experiments. [Paper, Tables 1 and 4](https://zhoujingyu.com/nedo.pdf) · [Released scene configuration](https://github.com/zhojyu/nedo/blob/ef77a7c9738d705e24c7d5644e4ef968ea6f485a/examples/configs/two-layers.yaml)
 
-| Scene and evidence | 5 iterations per step | 20 iterations per step |
+| Implementation | Average solver time per step | Effective FPS |
 | :--- | ---: | ---: |
-| **Apple M1 · measured here** · 512-triangle hanging sheet, two anchors, contact disabled | **48.40** effective FPS | **13.12** effective FPS |
-| **NVIDIA RTX 4090 · authors’ result** · 45.4k-triangle two-layer outfit, cloth and body contact | **64.98** effective FPS | **28.40** effective FPS |
+| Apple M1, 16 GB · measured on a MacBook Pro | **324.04 ms** | **0.62** |
+| NVIDIA RTX 4090 · reported by the authors | **3.08 ms** | **64.98** |
 
-**How to read the comparison.** The rows match the time step, iteration budgets and units. Mesh size, contact handling and inference precision differ. A hardware speed ratio would require running the same scene and settings on both devices. The paper uses FP16 network inference with FP32 physical state. This port uses FP32 throughout. [Paper, Tables 1 and 4 and implementation appendix](https://zhoujingyu.com/nedo.pdf) · [Authors’ results](https://zhoujingyu.com/nedo/#:~:text=Intersection%20and%20performance%20on%20Two%20layers)
+At 60 effective FPS, one second of motion takes one second to compute. On the Mac, 13.47 seconds of motion took **21 min 49 s** to compute. This is one end-to-end solver run with device synchronization and trajectory copies. Data loading, geometry setup and video encoding are excluded. The MP4 plays at 30 FPS regardless of solver speed.
 
-The M1 numbers are medians of three one-second runs after one full warm-up per budget, including device synchronization and trajectory copies. Rendering and encoding are timed separately. At the default **30 iterations**, the median was **6.77 s** or **8.86 effective FPS**. [Individual timings and environment](benchmarks/apple-m1.json) · [Benchmark script](benchmarks/hanging_cloth.py) · [Comparison card (PNG)](assets/hardware-comparison.png)
+The M1 runs the learned network and cloth contact search on its GPU with MLX and Metal. Warp CPU kernels evaluate forces, query the moving body and apply Divide and Truncate to cloth updates. The authors benchmarked their GPU implementation. The timing difference includes both hardware and implementation. [M1 measurements](benchmarks/two-layers-m1.json) · [Reproduce the run](examples/README.md#two-layers) · [Comparison card](assets/hardware-comparison.png)
 
-```sh
-uv run --locked --python 3.12 python benchmarks/hanging_cloth.py
-```
+**Contact quality.** Across 405 saved M1 states, the intersection audit found zero intersecting triangle pairs within either garment or between garments. Cloth intersected the body in **39 of 405 states**, averaging **1.21 intersecting pairs per state** across the full sequence (peak 84). The jacket slips from the shoulders toward the elbows near the end of the M1 video. The authors report zero intersecting pairs in all three categories on the RTX 4090. [Audit code](benchmarks/audit_two_layers.py) · [Verification details](docs/verification.md)
 
 ## Inside the repository
 
 | Path | Contents |
 | :--- | :--- |
-| [src/nedo_metal/](src/nedo_metal/) | MLX graph network, cloth energies, implicit Euler solver and renderer |
-| [checkpoints/](checkpoints/) | Original trained parameters converted to safetensors |
-| [examples/](examples/) | Runnable scene configuration and a guide to changing it |
-| [config.yaml](config.yaml) | Shared solver defaults |
-| [infer.py](infer.py) · [render.py](render.py) | Save a trajectory, then render it separately |
-| [assets/](assets/) · [benchmarks/](benchmarks/) | Recorded demo, comparison graphic and timing data |
-| [tests/](tests/) · [tools/](tools/) | Physics checks, PyTorch parity and weight conversion |
-
-This release implements contact-free cloth with fixed anchors. The upstream research also covers contact, DAT and volumetric bodies. [Numerical checks and scope](docs/verification.md)
+| [src/nedo_metal/](src/nedo_metal/) | Learned optimizer, cloth mechanics, Metal contact search and renderers |
+| [checkpoints/](checkpoints/) | Authors’ trained weights converted to safetensors |
+| [examples/](examples/) | Run the two-layer outfit or experiment with a small hanging sheet |
+| [config.yaml](config.yaml) · [infer.py](infer.py) · [render.py](render.py) | Defaults and trajectory tools for the hanging sheet |
+| [assets/](assets/) · [benchmarks/](benchmarks/) | Simulation footage, measurements and intersection audit |
+| [tests/](tests/) · [tools/](tools/) | Physics checks, network parity and checkpoint conversion |
 
 ## Research credits
 
-**Jingyu Zhou and Chenyang Zhou contributed equally. Junjie Cao and Anka He Chen are the corresponding authors.** The research is a collaboration between Dalian University of Technology and NVIDIA. The original team designed NeDO, trained the checkpoint and published the RTX 4090 measurements. This port adapts their optimizer and cloth equations to MLX. [Paper (PDF)](https://zhoujingyu.com/nedo.pdf) · [Project and citation](https://zhoujingyu.com/nedo/) · [Source and checkpoint](https://github.com/zhojyu/nedo/tree/ef77a7c9738d705e24c7d5644e4ef968ea6f485a) · [License](LICENSE) · [Attribution](NOTICE)
+Jingyu Zhou and Chenyang Zhou contributed equally. Junjie Cao and Anka He Chen are the corresponding authors. The original team at Dalian University of Technology and NVIDIA designed NeDO, trained the model and released the source, checkpoint and scene data. This port uses their work to run the experiment on Apple Silicon. [Paper](https://zhoujingyu.com/nedo.pdf) · [Authors, project and citation](https://zhoujingyu.com/nedo/) · [Pinned upstream release](https://github.com/zhojyu/nedo/tree/ef77a7c9738d705e24c7d5644e4ef968ea6f485a) · [License](LICENSE) · [Attribution](NOTICE)

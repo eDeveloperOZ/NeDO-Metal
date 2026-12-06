@@ -1,0 +1,87 @@
+{
+  "upstream_commit": "ef77a7c9738d705e24c7d5644e4ef968ea6f485a",
+  "scene_files_sha256": {
+    "garment.npz": "3639d915e4cf8151824861cb35c64115df00b0397e658979e59e21ee2a1edbf0",
+    "body.npz": "7d284b373f863434647eee6f8ec833e4fc57ef18a90a08714efab79a208372cf"
+  },
+  "machine": {
+    "model": "MacBook Pro",
+    "chip": "Apple M1",
+    "unified_memory_gib": 16,
+    "macos": "27.2.1",
+    "python": "3.12.13",
+    "packages": {
+      "mlx": "0.32.5",
+      "mlx-metal": "0.32.5",
+      "warp-lang": "1.18.0",
+      "numpy": "2.5.5",
+      "libigl": "2.6.3"
+    }
+  },
+  "method": {
+    "runs": 1,
+    "reference_hz": 60,
+    "simulated_seconds": 13.466666666666667,
+    "clock": "Accumulated elapsed wall time per synchronized physics step, including the first step and saved trajectory copies. Loading, initialization, progress logging and video encoding excluded.",
+    "gpu": "MLX graph-network inference and Metal cloth contact pair search",
+    "cpu": "Warp energy gradients, moving-body queries and cloth Divide and Truncate",
+    "precision": "FP16 neural layers. FP32 scale controller and physical state."
+  },
+  "measurement": {
+    "scene": "two-layers",
+    "device": "Apple M1",
+    "vertices": 23059,
+    "triangles": 45411,
+    "body_triangles": 13776,
+    "iterations": 5,
+    "steps": 4040,
+    "dt": 0.0033333333333333335,
+    "query_radius_m": 0.007,
+    "simulation_seconds": 1309.129381459119,
+    "effective_fps": 0.6172040834492812,
+    "contact_refreshes": 10223,
+    "frame_stride": 10,
+    "first_step_seconds": 1.777801541989902
+  },
+  "saved_frame_intersection_audit": {
+    "frames": 405,
+    "frame_rate_hz": 30,
+    "categories": [
+      "self",
+      "layer",
+      "body"
+    ],
+    "mean_pairs_per_frame": [
+      0.0,
+      0.0,
+      1.2098765432098766
+    ],
+    "max_pairs_per_frame": [
+      0,
+      0,
+      84
+    ],
+    "frames_with_pairs": [
+      0,
+      0,
+      39
+    ]
+  },
+  "published_reference": {
+    "source": "https://zhoujingyu.com/nedo.pdf",
+    "tables": [
+      1,
+      4
+    ],
+    "scene": "Two layers (Fig. 21, top)",
+    "device": "NVIDIA RTX 4090",
+    "iterations": 5,
+    "effective_fps": 64.98,
+    "ms_per_step_average": 3.08,
+    "mean_intersecting_pairs_per_frame": {
+      "self": 0,
+      "layer": 0,
+      "body": 0
+    }
+  }
+}
