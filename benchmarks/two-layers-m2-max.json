@@ -1,0 +1,73 @@
+{
+  "nedo_metal_commit": "6322482fb651c9f0c5016c982587b8d3acc442a2",
+  "upstream_commit": "ef77a7c9738d705e24c7d5644e4ef968ea6f485a",
+  "scene_files_sha256": {
+    "garment.npz": "3639d915e4cf8151824861cb35c64115df00b0397e658979e59e21ee2a1edbf0",
+    "body.npz": "7d284b373f863434647eee6f8ec833e4fc57ef18a90a08714efab79a208372cf"
+  },
+  "machine": {
+    "model": "MacBook Pro",
+    "chip": "Apple M2 Max",
+    "unified_memory_gib": 32,
+    "macos": "27.2.1",
+    "python": "3.12.13",
+    "packages": {
+      "mlx": "0.32.5",
+      "mlx-metal": "0.32.5",
+      "warp-lang": "1.18.0",
+      "numpy": "2.5.5",
+      "libigl": "2.6.3"
+    },
+    "gpu_cores": 38
+  },
+  "method": {
+    "runs": 1,
+    "reference_hz": 60,
+    "simulated_seconds": 13.466666666666667,
+    "clock": "Accumulated elapsed wall time per synchronized physics step, including the first step and saved trajectory copies. Loading, initialization, progress logging and video encoding excluded.",
+    "gpu": "FP16 garment network with fused normalization, vectorized neighbor mean and FP32 pooling; signed body and cloth search, gradients and projection on Metal.",
+    "cpu": "Refits moving-body bounds and assembles contact planes once per physics step. Ambiguous ray tests use Warp CPU. The host checks the cloth refresh flag and sizes rebuilt pair lists.",
+    "precision": "FP16 neural layers. FP32 scale controller and physical state."
+  },
+  "measurement": {
+    "scene": "two-layers",
+    "backend": "metal",
+    "device": "Apple M2 Max",
+    "vertices": 23059,
+    "triangles": 45411,
+    "body_triangles": 13776,
+    "iterations": 5,
+    "steps": 4040,
+    "dt": 0.0033333333333333335,
+    "query_radius_m": 0.007,
+    "simulation_seconds": 128.66289764037356,
+    "effective_fps": 6.279976705160532,
+    "contact_refreshes": 10223,
+    "frame_stride": 10,
+    "first_step_seconds": 5.072391499998048
+  },
+  "saved_frame_intersection_audit": {
+    "frames": 405,
+    "frame_rate_hz": 30,
+    "categories": [
+      "self",
+      "layer",
+      "body"
+    ],
+    "mean_pairs_per_frame": [
+      0.0,
+      0.0,
+      1.2098765432098766
+    ],
+    "max_pairs_per_frame": [
+      0,
+      0,
+      84
+    ],
+    "frames_with_pairs": [
+      0,
+      0,
+      39
+    ]
+  }
+}
