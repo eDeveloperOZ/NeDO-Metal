@@ -16,7 +16,7 @@ from nedo_metal.two_layers.metal_solver import MetalSolver
 from nedo_metal.two_layers.run import run
 
 
-def capture_first_step(data):
+def capture_first_step(data, fused_network=False):
     calls = []
     edges = None
     advance = MetalSolver.advance
@@ -33,13 +33,19 @@ def capture_first_step(data):
 
     with TemporaryDirectory() as tmp, patch.object(MetalSolver, "advance", capture):
         with redirect_stdout(sys.stderr):
-            run(data, Path(tmp) / "first-step", iterations=5, steps=1)
+            run(
+                data,
+                Path(tmp) / "first-step",
+                iterations=5,
+                steps=1,
+                fused_network=fused_network,
+            )
     assert len(calls) == 5
     return calls, edges
 
 
-def measure(data, repeats):
-    calls, _ = capture_first_step(data)
+def measure(data, repeats, fused_network=False):
+    calls, _ = capture_first_step(data, fused_network=fused_network)
 
     def replay():
         for predict, gradient, history in calls:
@@ -53,6 +59,7 @@ def measure(data, repeats):
         samples.append(1000 * (perf_counter() - start))
     return {
         "device": mx.device_info()["device_name"],
+        "network": "fused" if fused_network else "garment",
         "vertices": calls[0][1].shape[0],
         "calls_per_sample": len(calls),
         "samples": repeats,
@@ -68,7 +75,12 @@ if __name__ == "__main__":
         "--data", type=Path, default=Path("outputs/nedo-examples/two-layers")
     )
     parser.add_argument("--repeats", type=int, default=50)
+    parser.add_argument(
+        "--fused",
+        action="store_true",
+        help="Benchmark the opt-in simdgroup_half8x8 FusedGarmentOptimizer",
+    )
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("--repeats must be positive")
-    print(json.dumps(measure(args.data, args.repeats), indent=2))
+    print(json.dumps(measure(args.data, args.repeats, fused_network=args.fused), indent=2))

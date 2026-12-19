@@ -13,16 +13,17 @@ import warp as wp
 from ..network import Optimizer, load_optimizer, graph_neighbors, initial_history
 from .scene import load_sequence, DT
 from .garment_network import GarmentOptimizer
+from .fused_garment_network import FusedGarmentOptimizer
 from .neighbors import neighbor_sum
 from .collision import ContactSolver, CPU_WORKERS, QUERY_RADIUS, array
 
 
-def run(data, output, iterations=5, steps=None, backend="metal"):
+def run(data, output, iterations=5, steps=None, backend="metal", fused_network=False):
     with ThreadPoolExecutor(max_workers=CPU_WORKERS) as workers:
-        return _run(data, output, iterations, steps, workers, backend)
+        return _run(data, output, iterations, steps, workers, backend, fused_network)
 
 
-def _run(data, output, iterations, steps, workers, backend):
+def _run(data, output, iterations, steps, workers, backend, fused_network=False):
     scene = load_sequence(data)
     total = round(scene.times[-1] / DT)
     steps = total if steps is None else steps
@@ -40,7 +41,14 @@ def _run(data, output, iterations, steps, workers, backend):
     output.mkdir(parents=True, exist_ok=False)
     mx.set_default_device(mx.gpu)
     geo = solver(scene, workers)
-    network = load_optimizer(GarmentOptimizer if backend == "metal" else Optimizer)
+    if fused_network and backend != "metal":
+        raise ValueError("fused_network requires backend='metal'")
+    network_cls = (
+        FusedGarmentOptimizer
+        if fused_network
+        else (GarmentOptimizer if backend == "metal" else Optimizer)
+    )
+    network = load_optimizer(network_cls)
     # The paper uses half precision for the network and float for simulation state.
     # Keep the original scale controller in float, matching upstream fused inference.
     for name in ("input_encoder", "blocks", "output_norm", "direction_head"):
@@ -134,8 +142,20 @@ def main():
     parser.add_argument("--iterations", type=int, choices=(5, 20), default=5)
     parser.add_argument("--steps", type=int)
     parser.add_argument("--backend", choices=("metal", "hybrid"), default="metal")
+    parser.add_argument(
+        "--fused-network",
+        action="store_true",
+        help="Use opt-in simdgroup_half8x8 fused FP16 garment network (metal backend only)",
+    )
     args = parser.parse_args()
-    run(args.data, args.output, args.iterations, args.steps, args.backend)
+    run(
+        args.data,
+        args.output,
+        args.iterations,
+        args.steps,
+        args.backend,
+        fused_network=args.fused_network,
+    )
 
 
 if __name__ == "__main__":
