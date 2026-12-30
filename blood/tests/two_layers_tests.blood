@@ -1,0 +1,329 @@
+namespace nedo_metal.tests.two_layers
+
+test "fake_gpu_garment_network_tile_and_pool_dispatch_schedule" {
+    provide { std.sys.Host, nedo_metal.gpu.FakeGpu } {
+        let weights = nedo_metal.safetensors.load_checkpoint(nedo_metal.safetensors.resolve_checkpoint_path())?
+        let counts = [131u64, 8193u64]
+        for nv in counts {
+            let net = nedo_metal.network.GarmentNetwork.create("stub", weights, nv)?
+            defer nedo_metal.network.GarmentNetwork.destroy(move net)
+            let b_grad = nedo_metal.gpu.Gpu.create_buffer(nv * 12u64)?
+            defer nedo_metal.gpu.Gpu.destroy_buffer(move b_grad)
+            let b_pg = nedo_metal.gpu.Gpu.create_buffer(nv * 12u64)?
+            defer nedo_metal.gpu.Gpu.destroy_buffer(move b_pg)
+            let b_pu = nedo_metal.gpu.Gpu.create_buffer(nv * 12u64)?
+            defer nedo_metal.gpu.Gpu.destroy_buffer(move b_pu)
+            let b_ls = nedo_metal.gpu.Gpu.create_buffer(12u64)?
+            defer nedo_metal.gpu.Gpu.destroy_buffer(move b_ls)
+            let b_idx = nedo_metal.gpu.Gpu.create_buffer(nv * 12u64 * 4u64)?
+            defer nedo_metal.gpu.Gpu.destroy_buffer(move b_idx)
+            let b_deg = nedo_metal.gpu.Gpu.create_buffer(nv * 4u64)?
+            defer nedo_metal.gpu.Gpu.destroy_buffer(move b_deg)
+
+            let cmds = Vec.new<nedo_metal.gpu_ffi.DispatchCmd>()
+            net.encode_forward(b_grad, b_pg, b_pu, b_ls, b_idx, b_deg, 12u32, mut cmds)
+            // Small mesh uses 1-pass pool (19 dispatches); >= 8192 uses 3-pass MLX pool (21 dispatches).
+            if nv < 8192u64 {
+                assert cmds.len() == 19u64
+            } else {
+                assert cmds.len() == 21u64
+            }
+            nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
+        }
+        let st = nedo_metal.gpu.FakeGpuInspect.stats()
+        assert st.batches_submitted == 2u64
+        assert st.live_buffers == 0u64
+        assert st.live_pipes == 0u64
+        assert st.live_libs == 0u64
+    }
+}
+
+@target(os: "macos")
+test "vt_search_grows_capacity_and_ee_search_deduplicates" {
+    provide { std.sys.Host, nedo_metal.gpu_ffi.MetalBridge, nedo_metal.gpu.MetalGpu } {
+        let search_src = nedo_metal.shaders.load_shader_source("cloth_search.metal")?
+
+        // 1. 40 triangles near vertex 0 exceed initial capacity of 32 slots.
+        let verts = Vec.new<f32>()
+        verts.push(0.0f32); verts.push(0.003f32); verts.push(0.0f32)
+        for _ in 0u64..40u64 {
+            verts.push(-0.01f32); verts.push(0.0f32); verts.push(-0.01f32)
+            verts.push(0.02f32);  verts.push(0.0f32); verts.push(-0.01f32)
+            verts.push(-0.01f32); verts.push(0.0f32); verts.push(0.02f32)
+        }
+        let faces = Vec.new<i32>()
+        for i in 1i32..121i32 {
+            faces.push(i)
+        }
+        let vt = nedo_metal.two_layers.MetalClothPairs.create(
+            search_src.view_of(),
+            faces.view_of(),
+            40u64,
+            verts.view_of(),
+            121u64,
+            true,
+        )?
+        defer nedo_metal.two_layers.MetalClothPairs.destroy(move vt)
+        let bx = nedo_metal.gpu.create_buffer_f32(verts.view_of())?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move bx)
+
+        let count = vt.search(bx, 0.008f32)?
+        assert vt.cap >= 64u64
+        let left = nedo_metal.gpu.download_i32(vt.b_left, 0u64, count)?
+        let right = nedo_metal.gpu.download_i32(vt.b_right, 0u64, count)?
+
+        // Vertex 0 must see all 40 faces in exact reverse Morton order, and no pair may be incident.
+        let v0_faces = Vec.new<i32>()
+        for k in 0u64..count {
+            let src = left[k]
+            let dst = right[k]
+            let f = dst.to_u64()
+            assert faces[3u64 * f] != src && faces[3u64 * f + 1u64] != src && faces[3u64 * f + 2u64] != src
+            if src == 0i32 {
+                v0_faces.push(dst)
+            }
+        }
+        assert v0_faces.len() == 40u64
+        for k in 0u64..40u64 {
+            assert v0_faces[k] == vt.order_host[39u64 - k]
+        }
+
+        // 2. EE search returns each close non-incident pair once: exactly [(0, 1)].
+        let ex = [
+            -0.1f32, 0.0f32, 0.0f32,
+            0.1f32, 0.0f32, 0.0f32,
+            0.0f32, 0.001f32, -0.1f32,
+            0.0f32, 0.001f32, 0.1f32,
+            0.1f32, 0.0f32, 0.1f32,
+        ]
+        let edges = [0i32, 1i32, 2i32, 3i32, 1i32, 4i32]
+        let ee = nedo_metal.two_layers.MetalClothPairs.create(
+            search_src.view_of(),
+            edges,
+            3u64,
+            ex,
+            5u64,
+            false,
+        )?
+        defer nedo_metal.two_layers.MetalClothPairs.destroy(move ee)
+        let bex = nedo_metal.gpu.create_buffer_f32(ex)?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move bex)
+        let ecount = ee.search(bex, 0.008f32)?
+        assert ecount == 1u64
+        let el = nedo_metal.gpu.download_i32(ee.b_left, 0u64, 1u64)?
+        let er = nedo_metal.gpu.download_i32(ee.b_right, 0u64, 1u64)?
+        assert el[0u64] == 0i32 && er[0u64] == 1i32
+    }
+}
+
+@target(os: "macos")
+test "resident_dat_prevents_penetration_and_enforces_trust_budget" {
+    provide { std.sys.Host, nedo_metal.gpu_ffi.MetalBridge, nedo_metal.gpu.MetalGpu } {
+        let dat_src = nedo_metal.shaders.load_shader_source("resident_dat.metal")?
+        let dat = nedo_metal.two_layers.MetalResidentDat.create(dat_src.view_of(), 4u64, 1u64, 2u64)?
+        defer nedo_metal.two_layers.MetalResidentDat.destroy(move dat)
+
+        // Vertex-face crossing test (gap = 0.002)
+        let x = [
+            1.25f32, 0.122f32, -0.125f32,
+            1.24f32, 0.120f32, -0.135f32,
+            1.26f32, 0.120f32, -0.135f32,
+            1.25f32, 0.120f32, -0.115f32,
+        ]
+        let y = [
+            1.25f32, 0.118f32, -0.125f32, // tries to cross below triangle at y=0.120
+            1.24f32, 0.120f32, -0.135f32,
+            1.26f32, 0.120f32, -0.135f32,
+            1.25f32, 0.120f32, -0.115f32,
+        ]
+        let faces = [1i32, 2i32, 3i32]
+        let edges = [0i32, 1i32, 2i32, 3i32]
+        let bx = nedo_metal.gpu.create_buffer_f32(x)?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move bx)
+        let by = nedo_metal.gpu.create_buffer_f32(y)?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move by)
+        let bout = nedo_metal.gpu.Gpu.create_buffer(48u64)?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move bout)
+        let bf = nedo_metal.gpu.create_buffer_i32(faces)?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move bf)
+        let be = nedo_metal.gpu.create_buffer_i32(edges)?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move be)
+        let bva = nedo_metal.gpu.create_buffer_i32([0i32])?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move bva)
+        let bvb = nedo_metal.gpu.create_buffer_i32([0i32])?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move bvb)
+
+        let cmds = Vec.new<nedo_metal.gpu_ffi.DispatchCmd>()
+        dat.encode_project(bx, by, bx, bf, be, 1u64, bva, bvb, 0u64, bva, bvb, bout, nedo_metal.two_layers.DAT_RADIUS, nedo_metal.two_layers.GAMMA, mut cmds)
+        nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
+
+        let fracs = nedo_metal.gpu.download_f32(dat.b_minimum, 0u64, 4u64)?
+        let out_pos = nedo_metal.gpu.download_f32(bout, 0u64, 12u64)?
+        assert fracs[0u64] < 1.0f32 && fracs[0u64] > 0.0f32
+        // Vertex 0 stays strictly above triangle plane y=0.120!
+        assert out_pos[1u64] > 0.120f32 && out_pos[1u64] < 0.122f32
+
+        // Budget test without pairs: displacement from ref exceeding radius triggers refresh!
+        let base = [0.0f32; 12]
+        let x2 = [0.0029f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let y2 = [0.007f32, 0.0f32, 0.0f32, -0.001f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let bref = nedo_metal.gpu.create_buffer_f32(base)?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move bref)
+        nedo_metal.gpu.upload_f32(bx, 0u64, x2)?
+        nedo_metal.gpu.upload_f32(by, 0u64, y2)?
+
+        cmds.clear()
+        dat.encode_project(bx, by, bref, bf, be, 0u64, bva, bvb, 0u64, bva, bvb, bout, nedo_metal.two_layers.DAT_RADIUS, nedo_metal.two_layers.GAMMA, mut cmds)
+        nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
+        let rf = nedo_metal.gpu.download_u32(dat.b_refresh, 0u64, 1u64)?
+        let out2 = nedo_metal.gpu.download_f32(bout, 0u64, 12u64)?
+        assert rf[0u64] == 1u32
+        assert (out2[0u64] - nedo_metal.two_layers.DAT_RADIUS).abs() < 1.0e-6f32
+        assert (out2[3u64] - (-0.001f32)).abs() < 1.0e-7f32
+    }
+}
+
+@target(os: "macos")
+test "device_hinge_angles_match_atan2_at_rounding_boundaries" {
+    provide { std.sys.Host, nedo_metal.gpu_ffi.MetalBridge, nedo_metal.gpu.MetalGpu } {
+        let force_src = nedo_metal.shaders.load_shader_source("elastic_forces.metal")?
+        let lib = nedo_metal.gpu.Gpu.compile_library(force_src.view_of(), true)?
+        defer nedo_metal.gpu.Gpu.destroy_library(move lib)
+        let pipe = nedo_metal.gpu.Gpu.create_pipeline(lib, "nedo_test_hinge_angle")?
+        defer nedo_metal.gpu.Gpu.destroy_pipeline(move pipe)
+
+        let pairs = [
+            0.6375910043716431f32, 0.6818650364875793f32,
+            0.06539547443389893f32, 0.19691675901412964f32,
+            0.288526713848114f32, 0.8513840436935425f32,
+            0.3009945750236511f32, 0.9015608429908752f32,
+            0.0f32, 1.0f32,
+            1.0f32, 1.0f32,
+            -0.6375910043716431f32, -0.6818650364875793f32,
+            0.0000002384185791015625f32, -1.0f32,
+        ]
+        let n: u64 = 8u64
+        let bin = nedo_metal.gpu.create_buffer_f32(pairs)?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move bin)
+        let bout = nedo_metal.gpu.Gpu.create_buffer(n * 4u64)?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move bout)
+
+        let dc = nedo_metal.gpu.cmd_compute(pipe, n.to_u32(), n.to_u32(), [bin.raw_handle(), bout.raw_handle()])
+        nedo_metal.gpu.cmd_push_u32(mut dc, n.to_u32())
+        nedo_metal.gpu.Gpu.submit_batch([dc], true)?
+
+        let got = nedo_metal.gpu.download_f32(bout, 0u64, n)?
+        for i in 0u64..n {
+            let expected = std.f32.atan2(pairs[2u64 * i], pairs[2u64 * i + 1u64])
+            let diff = (got[i] - expected).abs()
+            assert diff <= 1.0e-6f32
+        }
+    }
+}
+
+@target(os: "macos")
+test "device_forces_handles_moving_body_elasticity_and_valence_over_16_contacts" {
+    provide { std.sys.Host, nedo_metal.gpu_ffi.MetalBridge, nedo_metal.gpu.MetalGpu } {
+        // 18 overlapping lower layers under vertex 0 (exceeds 16-entry local sort in nedo_accumulate_contacts).
+        let ncontacts: u64 = 18u64
+        let rest = Vec.new<f32>()
+        let base_c = [
+            -0.02f32, 0.0f32, -0.02f32,
+             0.02f32, 0.0f32, -0.02f32,
+            -0.02f32, 0.0f32,  0.02f32,
+             0.02f32, 0.0f32,  0.02f32,
+        ]
+        // Top sheet (vertices 0..3)
+        for v in 0u64..4u64 {
+            rest.push(base_c[3u64 * v] + 0.016f32)
+            rest.push(base_c[3u64 * v + 1u64] + 0.0014f32)
+            rest.push(base_c[3u64 * v + 2u64] + 0.024f32)
+        }
+        // 18 stacked lower sheets
+        for layer in 0u64..ncontacts {
+            let y_off = layer.to_f32() * 0.00002f32
+            for v in 0u64..4u64 {
+                rest.push(base_c[3u64 * v])
+                rest.push(base_c[3u64 * v + 1u64] + y_off)
+                rest.push(base_c[3u64 * v + 2u64])
+            }
+        }
+        let faces = Vec.new<i32>()
+        for i in 0u64..(ncontacts + 1u64) {
+            let o = (4u64 * i).to_i32()
+            faces.push(o); faces.push(o + 2i32); faces.push(o + 3i32)
+            faces.push(o + 3i32); faces.push(o + 1i32); faces.push(o)
+        }
+        let nv = rest.len() / 3u64
+        let nf = faces.len() / 3u64
+        let geom = nedo_metal.math_util.compute_rest_geometry(
+            rest.view_of(),
+            nv,
+            faces.view_of(),
+            nf,
+            nedo_metal.two_layers.GARMENT_DENSITY,
+            nedo_metal.two_layers.GARMENT_BEND_K,
+            false,
+        )
+        let x = rest.clone()
+        x[3u64] += 0.0004f32
+        x[4u64] += 0.0003f32
+        x[5u64] -= 0.0005f32
+        let inertial = x.clone()
+        let prev = x.clone()
+        let pts = x.clone()
+        let mot = Vec.filled<f32>(nv * 3u64, 0.0f32)
+        let norm = Vec.filled<f32>(nv * 3u64, 0.0f32)
+        for v in 0u64..nv {
+            pts[3u64 * v + 1u64] = -0.002f32
+            mot[3u64 * v] = 0.00008f32
+            norm[3u64 * v + 1u64] = 1.0f32
+        }
+
+        let vt_a = Vec.filled<i32>(ncontacts, 0i32)
+        let vt_b = Vec.with_capacity<i32>(ncontacts)
+        for k in 0u64..ncontacts {
+            vt_b.push((2u64 + 2u64 * k).to_i32())
+        }
+
+        let force_src = nedo_metal.shaders.load_shader_source("elastic_forces.metal")?
+        let df = nedo_metal.two_layers.MetalDeviceForces.create(force_src.view_of(), nv, faces.view_of(), nf, geom)?
+        defer nedo_metal.two_layers.MetalDeviceForces.destroy(move df)
+
+        let bx = nedo_metal.gpu.create_buffer_f32(x.view_of())?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move bx)
+        let bin = nedo_metal.gpu.create_buffer_f32(inertial.view_of())?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move bin)
+        let bp = nedo_metal.gpu.create_buffer_f32(prev.view_of())?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move bp)
+        let bpts = nedo_metal.gpu.create_buffer_f32(pts.view_of())?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move bpts)
+        let bmot = nedo_metal.gpu.create_buffer_f32(mot.view_of())?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move bmot)
+        let bnorm = nedo_metal.gpu.create_buffer_f32(norm.view_of())?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move bnorm)
+        let bvta = nedo_metal.gpu.create_buffer_i32(vt_a.view_of())?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move bvta)
+        let bvtb = nedo_metal.gpu.create_buffer_i32(vt_b.view_of())?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move bvtb)
+
+        // Compare gradient with 16 contacts vs all 18 contacts (verifying >16 fallback accumulates real force!)
+        let cmds = Vec.new<nedo_metal.gpu_ffi.DispatchCmd>()
+        df.encode_evaluate(bx, bin, bp, bpts, bmot, bnorm, 16u64, bvta, bvtb, 0u64, bvta, bvtb, mut cmds)
+        nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
+        let g16 = nedo_metal.gpu.download_f32(df.b_grad, 0u64, nv * 3u64)?
+
+        cmds.clear()
+        df.encode_evaluate(bx, bin, bp, bpts, bmot, bnorm, 18u64, bvta, bvtb, 0u64, bvta, bvtb, mut cmds)
+        nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
+        let g18 = nedo_metal.gpu.download_f32(df.b_grad, 0u64, nv * 3u64)?
+
+        for val in g18 {
+            assert val.is_finite()
+        }
+        // Body friction pushes vertex 0 in -x (gradient_x < -0.1)
+        assert g18[0u64] < -0.1f32
+        // Contacts 17 and 18 beyond local 16-entry sort add repulsive upward force (-y gradient)
+        assert g16[1u64] - g18[1u64] > 0.1f32
+    }
+}

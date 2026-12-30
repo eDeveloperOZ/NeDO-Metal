@@ -1,0 +1,454 @@
+namespace nedo_metal
+
+@derive(std.Json)
+priv struct HangingCliReport {
+    device: str
+    vertices: u64
+    steps: u64
+    dt: f64
+    iterations_per_step: u64
+    simulation_seconds: f64
+    max_pin_drift_m: f64
+    final_center_of_mass_y_m: f64
+    lowest_center_of_mass_y_m: f64
+    render_seconds: f64
+    output: str
+}
+
+priv fn usage() -> str {
+    """
+    nedo-metal-blood — Native Blood + Metal implementation of NeDO-Metal
+
+    Usage:
+      nedo-metal-blood demo hanging-cloth [--output PATH] [--steps N] [--size N] [--iterations N]
+      nedo-metal-blood demo two-layers [--data DIR] [--output PATH] [--iterations 5|20] [--steps N] [--rollout-dir DIR]
+      nedo-metal-blood bench network [--data DIR] [--runs N]
+      nedo-metal-blood bench two-layers [--data DIR] [--steps N] [--iterations 5|20]
+      nedo-metal-blood parity hanging --out-dir DIR [--steps N] [--size N] [--iterations N]
+      nedo-metal-blood parity garment --in-dir DIR --out-dir DIR
+    """
+}
+
+priv fn run_demo_hanging(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, nedo_metal.gpu.Gpu } {
+    let output = "outputs/hanging-cloth.mp4"
+    let steps: u64 = 300u64
+    let size: u64 = 17u64
+    let iterations: u64 = 30u64
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--output" && i + 1u64 < args.len() {
+            output = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--steps" && i + 1u64 < args.len() {
+            steps = std.num.parse_u64(args[i + 1u64]) catch { _ => { std.sys.Stdio.eprintln("invalid --steps"); return 2u8 } }
+            i += 2u64
+        } else if a == "--size" && i + 1u64 < args.len() {
+            size = std.num.parse_u64(args[i + 1u64]) catch { _ => { std.sys.Stdio.eprintln("invalid --size"); return 2u8 } }
+            i += 2u64
+        } else if a == "--iterations" && i + 1u64 < args.len() {
+            iterations = std.num.parse_u64(args[i + 1u64]) catch { _ => { std.sys.Stdio.eprintln("invalid --iterations"); return 2u8 } }
+            i += 2u64
+        } else {
+            std.sys.Stdio.eprintln("unknown option: $a")
+            return 2u8
+        }
+    }
+
+    try {
+        let weights = nedo_metal.safetensors.load_checkpoint(nedo_metal.safetensors.resolve_checkpoint_path())?
+        let net_src = nedo_metal.shaders.load_shader_source("network_fp32.metal")?
+        let el_src = nedo_metal.shaders.load_shader_source("elastic_forces.metal")?
+        let cloth = nedo_metal.hanging_cloth.make_hanging_cloth(size)
+        let (frames, sim_s) = nedo_metal.hanging_cloth.simulate_hanging_cloth(
+            cloth,
+            weights,
+            net_src.view_of(),
+            el_src.view_of(),
+            steps,
+            iterations,
+        )?
+        let metrics = nedo_metal.hanging_cloth.validate_rollout(frames.view_of(), cloth, sim_s, iterations)?
+        let rt0 = std.perf.now_ns()
+        nedo_metal.render.render_hanging_cloth_mp4(
+            frames.view_of(),
+            cloth.faces.view_of(),
+            cloth.num_faces,
+            cloth.pinned.view_of(),
+            output,
+        )?
+        let render_s = (std.perf.now_ns() - rt0).to_f64() * 1.0e-9
+        let rep = HangingCliReport {
+            device: nedo_metal.gpu.Gpu.device_name(),
+            vertices: metrics.vertices,
+            steps: metrics.steps,
+            dt: 1.0 / 300.0,
+            iterations_per_step: metrics.iterations_per_step,
+            simulation_seconds: metrics.simulation_seconds,
+            max_pin_drift_m: metrics.max_pin_drift_m,
+            final_center_of_mass_y_m: metrics.final_center_of_mass_y_m,
+            lowest_center_of_mass_y_m: metrics.lowest_center_of_mass_y_m,
+            render_seconds: render_s,
+            output,
+        }
+        let j = std.json.encode(rep)
+        let pretty = std.json.format_pretty(j) catch { std.json.Bad { .. } => j }
+        std.sys.Stdio.write_out("$pretty\n")?
+        0u8
+    } catch {
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("I/O error ($path): $kind"); 1u8 }
+        _ => { std.sys.Stdio.eprintln("hanging-cloth execution failed"); 1u8 }
+    }
+}
+
+priv fn run_demo_two_layers(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, nedo_metal.gpu.Gpu } {
+    let data_dir = "outputs/nedo-examples/two-layers"
+    let output = "outputs/two-layers.mp4"
+    let iterations: u64 = 5u64
+    let steps_opt: Option<u64> = .None
+    let rollout_dir_opt: Option<str> = .None
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--data" && i + 1u64 < args.len() {
+            data_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--output" && i + 1u64 < args.len() {
+            output = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--iterations" && i + 1u64 < args.len() {
+            iterations = std.num.parse_u64(args[i + 1u64]) catch { _ => { std.sys.Stdio.eprintln("invalid --iterations"); return 2u8 } }
+            i += 2u64
+        } else if a == "--steps" && i + 1u64 < args.len() {
+            let s = std.num.parse_u64(args[i + 1u64]) catch { _ => { std.sys.Stdio.eprintln("invalid --steps"); return 2u8 } }
+            steps_opt = .Some(s)
+            i += 2u64
+        } else if a == "--rollout-dir" && i + 1u64 < args.len() {
+            rollout_dir_opt = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else {
+            std.sys.Stdio.eprintln("unknown option: $a")
+            return 2u8
+        }
+    }
+
+    try {
+        nedo_metal.npy_npz.fetch_two_layers(data_dir)?
+        let scene = nedo_metal.npy_npz.load_two_layers_scene(data_dir)?
+        let weights = nedo_metal.safetensors.load_checkpoint(nedo_metal.safetensors.resolve_checkpoint_path())?
+        let rdir = rollout_dir_opt ?? "${output}.rollout"
+        let report = nedo_metal.two_layers.run_two_layers_rollout(
+            scene,
+            weights,
+            .Some(rdir.clone()),
+            iterations,
+            steps_opt,
+            false,
+        )?
+        nedo_metal.render.render_two_layers_mp4(scene, rdir, output)?
+        let j = std.json.encode(report)
+        let pretty = std.json.format_pretty(j) catch { std.json.Bad { .. } => j }
+        std.sys.Stdio.write_out("$pretty\n$output\n")?
+        0u8
+    } catch {
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("I/O error ($path): $kind"); 1u8 }
+        _ => { std.sys.Stdio.eprintln("two-layers execution failed"); 1u8 }
+    }
+}
+
+priv fn run_bench_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, nedo_metal.gpu.Gpu } {
+    if args.len() == 0u64 {
+        std.sys.Stdio.eprintln(usage())
+        return 2u8
+    }
+    let sub = args[0u64]
+    let rest = args[1u64..args.len()]
+    let data_dir = "outputs/nedo-examples/two-layers"
+    let runs: u64 = 10u64
+    let steps: u64 = 100u64
+    let iterations: u64 = 5u64
+    let i: u64 = 0u64
+    while i < rest.len() {
+        let a = rest[i]
+        if a == "--data" && i + 1u64 < rest.len() {
+            data_dir = rest[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--runs" && i + 1u64 < rest.len() {
+            runs = std.num.parse_u64(rest[i + 1u64]) catch { _ => { std.sys.Stdio.eprintln("invalid --runs"); return 2u8 } }
+            i += 2u64
+        } else if a == "--steps" && i + 1u64 < rest.len() {
+            steps = std.num.parse_u64(rest[i + 1u64]) catch { _ => { std.sys.Stdio.eprintln("invalid --steps"); return 2u8 } }
+            i += 2u64
+        } else if a == "--iterations" && i + 1u64 < rest.len() {
+            iterations = std.num.parse_u64(rest[i + 1u64]) catch { _ => { std.sys.Stdio.eprintln("invalid --iterations"); return 2u8 } }
+            i += 2u64
+        } else {
+            std.sys.Stdio.eprintln("unknown bench option: $a")
+            return 2u8
+        }
+    }
+
+    if sub == "network" {
+        try {
+            let rep = nedo_metal.bench.run_bench_network(data_dir, runs)?
+            let j = std.json.encode(rep)
+            let pretty = std.json.format_pretty(j) catch { std.json.Bad { .. } => j }
+            std.sys.Stdio.write_out("$pretty\n")?
+            0u8
+        } catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("I/O error ($path): $kind"); 1u8 }
+            _ => { std.sys.Stdio.eprintln("bench network failed"); 1u8 }
+        }
+    } else if sub == "two-layers" {
+        try {
+            nedo_metal.npy_npz.fetch_two_layers(data_dir)?
+            let scene = nedo_metal.npy_npz.load_two_layers_scene(data_dir)?
+            let weights = nedo_metal.safetensors.load_checkpoint(nedo_metal.safetensors.resolve_checkpoint_path())?
+            let rep = nedo_metal.two_layers.run_two_layers_rollout(
+                scene,
+                weights,
+                .None,
+                iterations,
+                .Some(steps),
+                true,
+            )?
+            let j = std.json.encode(rep)
+            let pretty = std.json.format_pretty(j) catch { std.json.Bad { .. } => j }
+            std.sys.Stdio.write_out("$pretty\n")?
+            0u8
+        } catch {
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("I/O error ($path): $kind"); 1u8 }
+            _ => { std.sys.Stdio.eprintln("bench two-layers failed"); 1u8 }
+        }
+    } else {
+        std.sys.Stdio.eprintln("unknown bench target: $sub")
+        2u8
+    }
+}
+
+// Parity helper subcommands used to cross-check Blood Metal outputs directly against Python/MLX.
+priv fn run_parity_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, nedo_metal.gpu.Gpu } {
+    if args.len() == 0u64 {
+        std.sys.Stdio.eprintln(usage())
+        return 2u8
+    }
+    let sub = args[0u64]
+    let rest = args[1u64..args.len()]
+    let in_dir = ""
+    let out_dir = ""
+    let steps: u64 = 1u64
+    let size: u64 = 17u64
+    let iterations: u64 = 30u64
+    let i: u64 = 0u64
+    while i < rest.len() {
+        let a = rest[i]
+        if a == "--in-dir" && i + 1u64 < rest.len() {
+            in_dir = rest[i + 1u64].clone(); i += 2u64
+        } else if a == "--out-dir" && i + 1u64 < rest.len() {
+            out_dir = rest[i + 1u64].clone(); i += 2u64
+        } else if a == "--steps" && i + 1u64 < rest.len() {
+            steps = std.num.parse_u64(rest[i + 1u64]) catch { std.Malformed { .. } | std.Overflow { .. } => return 2u8 }; i += 2u64
+        } else if a == "--size" && i + 1u64 < rest.len() {
+            size = std.num.parse_u64(rest[i + 1u64]) catch { std.Malformed { .. } | std.Overflow { .. } => return 2u8 }; i += 2u64
+        } else if a == "--iterations" && i + 1u64 < rest.len() {
+            iterations = std.num.parse_u64(rest[i + 1u64]) catch { std.Malformed { .. } | std.Overflow { .. } => return 2u8 }; i += 2u64
+        } else {
+            return 2u8
+        }
+    }
+
+    if sub == "hanging" {
+        try {
+            std.sys.Fs.make_dir_all(out_dir)?
+            let weights = nedo_metal.safetensors.load_checkpoint(nedo_metal.safetensors.resolve_checkpoint_path())?
+            let net_src = nedo_metal.shaders.load_shader_source("network_fp32.metal")?
+            let el_src = nedo_metal.shaders.load_shader_source("elastic_forces.metal")?
+            let cloth = nedo_metal.hanging_cloth.make_hanging_cloth(size)
+            let (frames, _) = nedo_metal.hanging_cloth.simulate_hanging_cloth(
+                cloth,
+                weights,
+                net_src.view_of(),
+                el_src.view_of(),
+                steps,
+                iterations,
+            )?
+            let flat = Vec.with_capacity<f32>(frames.len() * cloth.num_verts * 3u64)
+            for f in frames {
+                for v in f { flat.push(v) }
+            }
+            let enc = nedo_metal.npy_npz.encode_npy_f32([frames.len(), cloth.num_verts, 3u64], flat.view_of())
+            std.sys.Fs.write(std.path.join(out_dir, "frames.npy"), enc)?
+            0u8
+        } catch {
+            _ => { std.sys.Stdio.eprintln("parity hanging failed"); 1u8 }
+        }
+    } else if sub == "garment" {
+        // Loads `gradient.npy`, `prev_grad.npy`, `prev_update.npy`, `log_scale.npy`, `indices.npy`, `degree.npy`
+        // from `in_dir`, runs one GarmentNetwork forward pass, and saves `update.npy`, `log_scale.npy` to `out_dir`.
+        try {
+            std.sys.Fs.make_dir_all(out_dir)?
+            let g_arr = nedo_metal.npy_npz.parse_npy(std.sys.Fs.read(std.path.join(in_dir, "gradient.npy"))?.view_of())?
+            let pg_arr = nedo_metal.npy_npz.parse_npy(std.sys.Fs.read(std.path.join(in_dir, "prev_grad.npy"))?.view_of())?
+            let pu_arr = nedo_metal.npy_npz.parse_npy(std.sys.Fs.read(std.path.join(in_dir, "prev_update.npy"))?.view_of())?
+            let ls_arr = nedo_metal.npy_npz.parse_npy(std.sys.Fs.read(std.path.join(in_dir, "log_scale.npy"))?.view_of())?
+            let idx_arr = nedo_metal.npy_npz.parse_npy(std.sys.Fs.read(std.path.join(in_dir, "indices.npy"))?.view_of())?
+            let deg_arr = nedo_metal.npy_npz.parse_npy(std.sys.Fs.read(std.path.join(in_dir, "degree.npy"))?.view_of())?
+
+            let nv = g_arr.shape[0u64]
+            let max_deg = idx_arr.shape[1u64]
+            let grad = nedo_metal.npy_npz.npy_to_f32(g_arr)?
+            let prev_grad = nedo_metal.npy_npz.npy_to_f32(pg_arr)?
+            let prev_upd = nedo_metal.npy_npz.npy_to_f32(pu_arr)?
+            let log_scale = nedo_metal.npy_npz.npy_to_f32(ls_arr)?
+            let indices = nedo_metal.npy_npz.npy_to_i32(idx_arr)?
+            let degree = nedo_metal.npy_npz.npy_to_i32(deg_arr)?
+
+            let weights = nedo_metal.safetensors.load_checkpoint(nedo_metal.safetensors.resolve_checkpoint_path())?
+            let net_src = nedo_metal.shaders.load_shader_source("network_fp16.metal")?
+            let net = nedo_metal.network.GarmentNetwork.create(net_src.view_of(), weights, nv)?
+            defer nedo_metal.network.GarmentNetwork.destroy(move net)
+
+            let b_g = nedo_metal.gpu.create_buffer_f32(grad.view_of())?
+            defer nedo_metal.gpu.Gpu.destroy_buffer(move b_g)
+            let b_pg = nedo_metal.gpu.create_buffer_f32(prev_grad.view_of())?
+            defer nedo_metal.gpu.Gpu.destroy_buffer(move b_pg)
+            let b_pu = nedo_metal.gpu.create_buffer_f32(prev_upd.view_of())?
+            defer nedo_metal.gpu.Gpu.destroy_buffer(move b_pu)
+            let b_ls = nedo_metal.gpu.create_buffer_f32(log_scale.view_of())?
+            defer nedo_metal.gpu.Gpu.destroy_buffer(move b_ls)
+            let b_idx = nedo_metal.gpu.create_buffer_i32(indices.view_of())?
+            defer nedo_metal.gpu.Gpu.destroy_buffer(move b_idx)
+            let b_deg = nedo_metal.gpu.create_buffer_i32(degree.view_of())?
+            defer nedo_metal.gpu.Gpu.destroy_buffer(move b_deg)
+
+            let cmds = Vec.new<nedo_metal.gpu_ffi.DispatchCmd>()
+            net.encode_forward(b_g, b_pg, b_pu, b_ls, b_idx, b_deg, max_deg.to_u32(), mut cmds)
+            nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
+
+            let upd_out = nedo_metal.gpu.download_f32(net.buf_update, 0u64, nv * 3u64)?
+            let ls_out = nedo_metal.gpu.download_f32(b_ls, 0u64, 3u64)?
+            std.sys.Fs.write(std.path.join(out_dir, "update.npy"), nedo_metal.npy_npz.encode_npy_f32([nv, 3u64], upd_out.view_of()))?
+            std.sys.Fs.write(std.path.join(out_dir, "log_scale.npy"), nedo_metal.npy_npz.encode_npy_f32([1u64, 3u64], ls_out.view_of()))?
+            0u8
+        } catch {
+            _ => { std.sys.Stdio.eprintln("parity garment failed"); 1u8 }
+        }
+    } else if sub == "fp32-net" {
+        // Loads `gradient.npy`, `prev_grad.npy`, `prev_update.npy`, `log_scale.npy`, `pinned.npy`,
+        // `indices.npy`, `degree.npy` from `in_dir`, runs one Fp32Network forward pass, and saves
+        // `update.npy`, `log_scale.npy` to `out_dir`.
+        try {
+            std.sys.Fs.make_dir_all(out_dir)?
+            let g_arr = nedo_metal.npy_npz.parse_npy(std.sys.Fs.read(std.path.join(in_dir, "gradient.npy"))?.view_of())?
+            let pg_arr = nedo_metal.npy_npz.parse_npy(std.sys.Fs.read(std.path.join(in_dir, "prev_grad.npy"))?.view_of())?
+            let pu_arr = nedo_metal.npy_npz.parse_npy(std.sys.Fs.read(std.path.join(in_dir, "prev_update.npy"))?.view_of())?
+            let ls_arr = nedo_metal.npy_npz.parse_npy(std.sys.Fs.read(std.path.join(in_dir, "log_scale.npy"))?.view_of())?
+            let pin_arr = nedo_metal.npy_npz.parse_npy(std.sys.Fs.read(std.path.join(in_dir, "pinned.npy"))?.view_of())?
+            let idx_arr = nedo_metal.npy_npz.parse_npy(std.sys.Fs.read(std.path.join(in_dir, "indices.npy"))?.view_of())?
+            let deg_arr = nedo_metal.npy_npz.parse_npy(std.sys.Fs.read(std.path.join(in_dir, "degree.npy"))?.view_of())?
+
+            let nv = g_arr.shape[0u64]
+            let max_deg = idx_arr.shape[1u64]
+            let grad = nedo_metal.npy_npz.npy_to_f32(g_arr)?
+            let prev_grad = nedo_metal.npy_npz.npy_to_f32(pg_arr)?
+            let prev_upd = nedo_metal.npy_npz.npy_to_f32(pu_arr)?
+            let log_scale = nedo_metal.npy_npz.npy_to_f32(ls_arr)?
+            let pin_i32 = nedo_metal.npy_npz.npy_to_i32(pin_arr)?
+            let pinned = Vec.with_capacity<u32>(nv)
+            let unpinned: u64 = 0u64
+            for p in pin_i32 {
+                if p == 0i32 {
+                    pinned.push(0u32)
+                    unpinned += 1u64
+                } else {
+                    pinned.push(1u32)
+                }
+            }
+            let indices = nedo_metal.npy_npz.npy_to_i32(idx_arr)?
+            let degree = nedo_metal.npy_npz.npy_to_i32(deg_arr)?
+
+            let weights = nedo_metal.safetensors.load_checkpoint(nedo_metal.safetensors.resolve_checkpoint_path())?
+            let net_src = nedo_metal.shaders.load_shader_source("network_fp32.metal")?
+            let net = nedo_metal.network.Fp32Network.create(net_src.view_of(), weights, nv, unpinned)?
+            defer nedo_metal.network.Fp32Network.destroy(move net)
+
+            let b_g = nedo_metal.gpu.create_buffer_f32(grad.view_of())?
+            defer nedo_metal.gpu.Gpu.destroy_buffer(move b_g)
+            let b_pg = nedo_metal.gpu.create_buffer_f32(prev_grad.view_of())?
+            defer nedo_metal.gpu.Gpu.destroy_buffer(move b_pg)
+            let b_pu = nedo_metal.gpu.create_buffer_f32(prev_upd.view_of())?
+            defer nedo_metal.gpu.Gpu.destroy_buffer(move b_pu)
+            let b_ls = nedo_metal.gpu.create_buffer_f32(log_scale.view_of())?
+            defer nedo_metal.gpu.Gpu.destroy_buffer(move b_ls)
+            let b_pin = nedo_metal.gpu.Gpu.create_buffer(nv * 4u64)?
+            defer nedo_metal.gpu.Gpu.destroy_buffer(move b_pin)
+            nedo_metal.gpu.upload_u32(b_pin, 0u64, pinned.view_of())?
+            let b_idx = nedo_metal.gpu.create_buffer_i32(indices.view_of())?
+            defer nedo_metal.gpu.Gpu.destroy_buffer(move b_idx)
+            let b_deg = nedo_metal.gpu.create_buffer_i32(degree.view_of())?
+            defer nedo_metal.gpu.Gpu.destroy_buffer(move b_deg)
+
+            let cmds = Vec.new<nedo_metal.gpu_ffi.DispatchCmd>()
+            net.encode_forward(b_g, b_pg, b_pu, b_ls, b_pin, b_idx, b_deg, max_deg.to_u32(), mut cmds)
+            nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
+
+            let upd_out = nedo_metal.gpu.download_f32(net.buf_update, 0u64, nv * 3u64)?
+            let ls_out = nedo_metal.gpu.download_f32(b_ls, 0u64, 3u64)?
+            std.sys.Fs.write(std.path.join(out_dir, "update.npy"), nedo_metal.npy_npz.encode_npy_f32([nv, 3u64], upd_out.view_of()))?
+            std.sys.Fs.write(std.path.join(out_dir, "log_scale.npy"), nedo_metal.npy_npz.encode_npy_f32([1u64, 3u64], ls_out.view_of()))?
+            0u8
+        } catch {
+            _ => { std.sys.Stdio.eprintln("parity fp32-net failed"); 1u8 }
+        }
+    } else {
+        2u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, nedo_metal.gpu_ffi.MetalBridge } {
+        let args = std.os.args()
+        if args.len() == 0u64 || args[0u64] == "-h" || args[0u64] == "--help" {
+            return try {
+                std.sys.Stdio.write_out(usage())?
+                0u8
+            } catch {
+                std.sys.IoError { .. } => 1u8
+            }
+        }
+        try {
+            provide { nedo_metal.gpu.MetalGpu } {
+                let cmd = args[0u64]
+                if cmd == "demo" {
+                    if args.len() < 2u64 {
+                        std.sys.Stdio.eprintln(usage())
+                        return 2u8
+                    }
+                    let scene = args[1u64]
+                    let rest = args[2u64..args.len()]
+                    if scene == "hanging-cloth" {
+                        run_demo_hanging(rest)
+                    } else if scene == "two-layers" {
+                        run_demo_two_layers(rest)
+                    } else {
+                        std.sys.Stdio.eprintln("unknown demo scene: $scene")
+                        2u8
+                    }
+                } else if cmd == "bench" {
+                    run_bench_cli(args[1u64..args.len()])
+                } else if cmd == "parity" {
+                    run_parity_cli(args[1u64..args.len()])
+                } else {
+                    std.sys.Stdio.eprintln("unknown command: $cmd\n${usage()}")
+                    2u8
+                }
+            }
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("failed to initialize Apple Metal device: $e")
+                1u8
+            }
+        }
+    }
+}

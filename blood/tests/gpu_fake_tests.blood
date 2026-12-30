@@ -1,0 +1,110 @@
+namespace nedo_metal.tests.gpu
+
+test "fake_gpu_buffers_blits_and_dispatches" {
+    provide { nedo_metal.gpu.FakeGpu } {
+        assert nedo_metal.gpu.Gpu.device_name() == "FakeGpu (in-memory)"
+        {
+            let lib = nedo_metal.gpu.Gpu.compile_library("kernel void k() {}", true)?
+            defer nedo_metal.gpu.Gpu.destroy_library(move lib)
+            let pipe = nedo_metal.gpu.Gpu.create_pipeline(lib, "k")?
+            defer nedo_metal.gpu.Gpu.destroy_pipeline(move pipe)
+            let a = nedo_metal.gpu.create_buffer_f32([1.5f32, -2.25f32, 3.0f32, 4.75f32])?
+            defer nedo_metal.gpu.Gpu.destroy_buffer(move a)
+            let b = nedo_metal.gpu.Gpu.create_buffer(16u64)?
+            defer nedo_metal.gpu.Gpu.destroy_buffer(move b)
+
+            let cmds = Vec.new<nedo_metal.gpu_ffi.DispatchCmd>()
+            cmds.push(nedo_metal.gpu.cmd_blit_copy(a, 0u64, b, 0u64, 16u64))
+            cmds.push(nedo_metal.gpu.cmd_blit_fill(a, 0u64, 16u64, 0u8))
+            let dc = nedo_metal.gpu.cmd_compute(pipe, 4u32, 4u32, [a.raw_handle(), b.raw_handle()])
+            nedo_metal.gpu.cmd_push_u32(mut dc, 4u32)
+            cmds.push(dc)
+            nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
+
+            let out_b = nedo_metal.gpu.download_f32(b, 0u64, 4u64)?
+            let out_a = nedo_metal.gpu.download_f32(a, 0u64, 4u64)?
+            assert out_b[0u64] == 1.5f32
+            assert out_b[1u64] == -2.25f32
+            assert out_b[2u64] == 3.0f32
+            assert out_b[3u64] == 4.75f32
+            assert out_a[0u64] == 0.0f32
+
+            let st = nedo_metal.gpu.FakeGpuInspect.stats()
+            assert st.batches_submitted == 1u64
+            assert st.compute_dispatches == 1u64
+            assert st.blit_ops == 2u64
+            assert st.live_buffers == 2u64
+            assert st.recorded_pipelines.len() == 1u64
+            assert st.recorded_pipelines[0u64] == "k"
+        }
+
+        // All linear handles were automatically released via defer on scope exit.
+        let st2 = nedo_metal.gpu.FakeGpuInspect.stats()
+        assert st2.live_buffers == 0u64
+        assert st2.live_libs == 0u64
+        assert st2.live_pipes == 0u64
+    }
+}
+
+@target(os: "macos")
+test "metal_gpu_add_one_kernel_roundtrip" {
+    provide { nedo_metal.gpu_ffi.MetalBridge, nedo_metal.gpu.MetalGpu } {
+        let name = nedo_metal.gpu.Gpu.device_name()
+        assert name.len() > 0u64
+
+        let src = """
+        #include <metal_stdlib>
+        using namespace metal;
+        struct Params { uint n; float add; };
+        kernel void add_const(
+            device const float* inp [[buffer(0)]],
+            device float* out [[buffer(1)]],
+            constant Params& p [[buffer(2)]],
+            uint gid [[thread_position_in_grid]]
+        ) {
+            if (gid < p.n) {
+                out[gid] = inp[gid] + p.add;
+            }
+        }
+        """
+        let lib = nedo_metal.gpu.Gpu.compile_library(src, true)?
+        defer nedo_metal.gpu.Gpu.destroy_library(move lib)
+        let pipe = nedo_metal.gpu.Gpu.create_pipeline(lib, "add_const")?
+        defer nedo_metal.gpu.Gpu.destroy_pipeline(move pipe)
+        let inp = nedo_metal.gpu.create_buffer_f32([1.0f32, 2.5f32, -3.0f32, 4.25f32])?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move inp)
+        let out = nedo_metal.gpu.Gpu.create_buffer(16u64)?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move out)
+
+        let dc = nedo_metal.gpu.cmd_compute(pipe, 4u32, 4u32, [inp.raw_handle(), out.raw_handle()])
+        nedo_metal.gpu.cmd_push_u32(mut dc, 4u32)
+        nedo_metal.gpu.cmd_push_f32(mut dc, 10.5f32)
+        nedo_metal.gpu.Gpu.submit_batch([dc], true)?
+
+        let got = nedo_metal.gpu.download_f32(out, 0u64, 4u64)?
+        assert got[0u64] == 11.5f32
+        assert got[1u64] == 13.0f32
+        assert got[2u64] == 7.5f32
+        assert got[3u64] == 14.75f32
+    }
+}
+
+@target(os: "macos")
+test "compile_all_standalone_metal_shaders_runtime" {
+    provide { std.sys.Host, nedo_metal.gpu_ffi.MetalBridge, nedo_metal.gpu.MetalGpu } {
+        let names = [
+            "network_fp32.metal",
+            "network_fp16.metal",
+            "body_query.metal",
+            "cloth_search.metal",
+            "elastic_forces.metal",
+            "resident_dat.metal",
+        ]
+        for fname in names {
+            let src = nedo_metal.shaders.load_shader_source(fname)?
+            let lib = nedo_metal.gpu.Gpu.compile_library(src.view_of(), true)?
+            nedo_metal.gpu.Gpu.destroy_library(move lib)
+        }
+    }
+}
+

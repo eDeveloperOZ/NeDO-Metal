@@ -1,0 +1,31 @@
+namespace nedo_metal.tests.npy_npz
+
+test "npy_f32_and_i64_roundtrip" {
+    let vals = [1.25f32, -3.5f32, 0.0f32, 42.0f32, -0.125f32, 7.0f32]
+    let enc = nedo_metal.npy_npz.encode_npy_f32([2u64, 3u64], vals)
+    let dec = nedo_metal.npy_npz.parse_npy(enc.view_of())?
+    assert dec.descr == "<f4"
+    assert dec.shape.len() == 2u64
+    assert dec.shape[0u64] == 2u64
+    assert dec.shape[1u64] == 3u64
+    let out = nedo_metal.npy_npz.npy_to_f32(dec)?
+    assert out.len() == 6u64
+    for i in 0u64..6u64 {
+        assert out[i] == vals[i]
+    }
+
+    let steps = [0i64, 10i64, 20i64, 30i64]
+    let enc_s = nedo_metal.npy_npz.encode_npy_i64([4u64], steps)
+    let dec_s = nedo_metal.npy_npz.parse_npy(enc_s.view_of())?
+    assert dec_s.descr == "<i8"
+    assert dec_s.shape.len() == 1u64
+    assert dec_s.shape[0u64] == 4u64
+    let out_s = nedo_metal.npy_npz.npy_to_i32(dec_s)?
+    assert out_s[0u64] == 0i32
+    assert out_s[3u64] == 30i32
+}
+
+test "sha256_known_vector" {
+    let hex = nedo_metal.npy_npz.sha256_hex("abc")
+    assert hex == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}

@@ -1,0 +1,94 @@
+namespace nedo_metal.tests.body_bvh
+
+@target(os: "macos")
+test "body_bvh_simd_refit_metal_query_and_f64_ambiguous_fallback" {
+    provide { std.sys.Host, nedo_metal.gpu_ffi.MetalBridge, nedo_metal.gpu.MetalGpu } {
+        // Two closed tetrahedra matching `tests/test_body_query.py`.
+        let body = [
+            0.0f32, 0.0f32, 0.0f32,
+            1.0f32, 0.0f32, 0.0f32,
+            0.0f32, 1.0f32, 0.0f32,
+            0.0f32, 0.0f32, 1.0f32,
+            2.0f32, 2.0f32, 2.0f32,
+            3.0f32, 2.0f32, 2.0f32,
+            2.0f32, 3.0f32, 2.0f32,
+            2.0f32, 2.0f32, 3.0f32,
+        ].to_vec()
+        let faces = [
+            0i32, 2i32, 1i32,
+            0i32, 1i32, 3i32,
+            0i32, 3i32, 2i32,
+            1i32, 2i32, 3i32,
+            4i32, 6i32, 5i32,
+            4i32, 5i32, 7i32,
+            4i32, 7i32, 6i32,
+            5i32, 6i32, 7i32,
+        ].to_vec()
+        let points = [
+            0.2f32, 0.3f32, -0.04f32, // outside tetra 0
+            0.2f32, 0.3f32, 0.04f32,  // inside tetra 0
+            0.5f32, -0.1f32, -0.1f32, // outside near edge
+            0.2f32, 0.2f32, 0.2f32,   // inside tetra 0
+            0.0f32, 0.0f32, 0.0f32,   // exact vertex -> exercises f64 ambiguous-ray fallback!
+            2.1f32, 2.2f32, 2.05f32,  // inside tetra 1
+            4.0f32, 4.0f32, 4.0f32,   // far outside
+        ].to_vec()
+
+        let bvh = nedo_metal.body_bvh.BodyBvh.build(body.view_of(), faces.view_of(), 8u64)
+        let body_src = nedo_metal.shaders.load_shader_source("body_query.metal")?
+        let bq = nedo_metal.body_bvh.MetalBodyQuery.create(
+            body_src.view_of(),
+            bvh,
+            8u64,
+            faces.view_of(),
+            points.view_of(),
+            7u64,
+        )?
+        defer nedo_metal.body_bvh.MetalBodyQuery.destroy(move bq)
+
+        let b_pts = nedo_metal.gpu.create_buffer_f32(points.view_of())?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move b_pts)
+        let hint = Vec.filled<i32>(7u64, -1i32)
+
+        let offsets = [0.0f32, 0.003f32, -0.002f32]
+        for off in offsets {
+            let moved = body.clone()
+            let v: u64 = 1u64
+            while v < 8u64 {
+                moved[3u64 * v] += off
+                v += 2u64
+            }
+            bvh.refit_simd(moved.view_of(), faces.view_of())
+            let metal_res = bq.run(b_pts, bvh, moved.view_of(), hint.view_of())?
+            // Exterior point 0 has sign +1, interior point 1 has sign -1
+            assert metal_res[0u64] >= 0.0f32
+            assert metal_res[3u64] == 1.0f32
+            assert metal_res[4u64] >= 0.0f32
+            assert metal_res[7u64] == -1.0f32
+            // Point 4 at (0,0,0) triggers exact ray ambiguity (face == -1 from Metal)
+            assert metal_res[16u64] < 0.0f32
+
+            let planes = nedo_metal.body_bvh.assemble_body_planes(
+                bvh,
+                points.view_of(),
+                7u64,
+                body.view_of(),
+                moved.view_of(),
+                faces.view_of(),
+                metal_res.view_of(),
+                mut hint,
+            )
+            assert planes.fallback_count >= 1u64
+            // Every query resolved to a valid face with finite normal and motion
+            for i in 0u64..7u64 {
+                assert hint[i] >= 0i32
+                let nx = planes.normals[3u64 * i]
+                let ny = planes.normals[3u64 * i + 1u64]
+                let nz = planes.normals[3u64 * i + 2u64]
+                let nlen = (nx * nx + ny * ny + nz * nz).sqrt()
+                assert (nlen - 1.0f32).abs() < 1.0e-5f32
+            }
+            body = moved
+        }
+    }
+}

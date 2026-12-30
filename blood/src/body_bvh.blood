@@ -1,0 +1,720 @@
+namespace nedo_metal.body_bvh
+
+// Native Blood CPU BVH build + per-step SIMD (`simd<f32, 4>`) refit for the moving body,
+// Metal signed-distance traversal, Blood CPU f64 ambiguous-ray fallback, and moving-body
+// contact plane assembly.
+
+const LEAF_MAX_PRIMS: u64 = 4u64
+
+// Exact parity ray of Warp 1.18.0 (seed 42), matching `body_query.metal`.
+const RAY_X_BITS: u32 = 0x3f83cd3eu32 // 0x1.079a7cp0f
+const RAY_Y_BITS: u32 = 0x3f8b1186u32 // 0x1.16230cp0f
+const RAY_Z_BITS: u32 = 0x3f8470e2u32 // 0x1.08e1c4p0f
+
+pub struct BodyBvh {
+    pub num_faces: u64
+    pub num_nodes: u64
+    pub root: i32
+    pub max_depth: u64
+    pub order: Vec<i32>       // [num_faces] triangle indices
+    pub node_left: Vec<i32>   // >=0: left child index; <0: ~leaf_start
+    pub node_right: Vec<i32>  // internal: right child index; leaf: leaf_end (exclusive)
+    pub nodes_lo: Vec<f32>    // [num_nodes * 4]: (min_x, min_y, min_z, float(node_left))
+    pub nodes_hi: Vec<f32>    // [num_nodes * 4]: (max_x, max_y, max_z, float(node_right))
+}
+
+@derive(Copy, Eq)
+priv struct BuildTask {
+    node_idx: u64
+    start: u64
+    end: u64
+    depth: u64
+}
+
+@derive(Copy, Eq)
+priv struct PrimKey {
+    centroid: f32
+    face_id: i32
+}
+
+// Builds a pre-order binary BVH (root = 0, children always > parent so reverse scan refits bottom-up).
+pub fn BodyBvh.build(verts: [f32], faces: [i32], num_faces: u64) -> BodyBvh {
+    let centroids = nedo_metal.math_util.primitive_centroids(verts, faces, num_faces, 3u64)
+    let order = Vec.with_capacity<i32>(num_faces)
+    for i in 0u64..num_faces {
+        order.push(i.to_i32())
+    }
+
+    let node_left = Vec.with_capacity<i32>(num_faces * 2u64)
+    let node_right = Vec.with_capacity<i32>(num_faces * 2u64)
+    node_left.push(0i32)
+    node_right.push(0i32)
+
+    let stack = Vec.new<BuildTask>()
+    stack.push(BuildTask { node_idx: 0u64, start: 0u64, end: num_faces, depth: 1u64 })
+    let max_depth: u64 = 1u64
+
+    while !stack.is_empty() {
+        let task = stack.pop() catch { NotFound { .. } => break }
+        if task.depth > max_depth {
+            max_depth = task.depth
+        }
+        let count = task.end - task.start
+        if count <= LEAF_MAX_PRIMS || task.depth >= 56u64 {
+            let enc_start = -(task.start.to_i32()) - 1i32 // bitwise ~start
+            node_left[task.node_idx] = enc_start
+            node_right[task.node_idx] = task.end.to_i32()
+            continue
+        }
+        // Compute centroid AABB to pick longest split axis.
+        let f0 = order[task.start].to_u64()
+        let cmin = nedo_metal.math_util.v3_at(centroids.view_of(), f0)
+        let cmax = cmin
+        for i in (task.start + 1u64)..task.end {
+            let p = nedo_metal.math_util.v3_at(centroids.view_of(), order[i].to_u64())
+            cmin = nedo_metal.math_util.v3_min(cmin, p)
+            cmax = nedo_metal.math_util.v3_max(cmax, p)
+        }
+        let ext_x = cmax.x - cmin.x
+        let ext_y = cmax.y - cmin.y
+        let ext_z = cmax.z - cmin.z
+        let axis: u64 = if ext_x >= ext_y && ext_x >= ext_z {
+            0u64
+        } else if ext_y >= ext_z {
+            1u64
+        } else {
+            2u64
+        }
+
+        // Partition by median along `axis` (sort slice keys).
+        let keys = Vec.with_capacity<PrimKey>(count)
+        for i in task.start..task.end {
+            let fid = order[i]
+            let c = centroids[fid.to_u64() * 3u64 + axis]
+            keys.push(PrimKey { centroid: c, face_id: fid })
+        }
+        keys.sort_by { (a: PrimKey, b: PrimKey) -> Ordering =>
+            if a.centroid < b.centroid {
+                Ordering.Less
+            } else if a.centroid > b.centroid {
+                Ordering.Greater
+            } else if a.face_id < b.face_id {
+                Ordering.Less
+            } else if a.face_id > b.face_id {
+                Ordering.Greater
+            } else {
+                Ordering.Equal
+            }
+        }
+        for i in 0u64..count {
+            order[task.start + i] = keys[i].face_id
+        }
+
+        let mid = task.start + count / 2u64
+        let left_idx = node_left.len()
+        node_left.push(0i32)
+        node_right.push(0i32)
+        let right_idx = node_left.len()
+        node_left.push(0i32)
+        node_right.push(0i32)
+
+        node_left[task.node_idx] = left_idx.to_i32()
+        node_right[task.node_idx] = right_idx.to_i32()
+
+        stack.push(BuildTask { node_idx: right_idx, start: mid, end: task.end, depth: task.depth + 1u64 })
+        stack.push(BuildTask { node_idx: left_idx, start: task.start, end: mid, depth: task.depth + 1u64 })
+    }
+
+    let num_nodes = node_left.len()
+    let nodes_lo = Vec.filled<f32>(num_nodes * 4u64, 0.0f32)
+    let nodes_hi = Vec.filled<f32>(num_nodes * 4u64, 0.0f32)
+    let bvh = BodyBvh {
+        num_faces,
+        num_nodes,
+        root: 0i32,
+        max_depth,
+        order,
+        node_left,
+        node_right,
+        nodes_lo,
+        nodes_hi,
+    }
+    bvh.refit_simd(verts, faces)
+    bvh
+}
+
+// Per-step SIMD (`simd<f32, 4>`) bottom-up refit of all body BVH bounds.
+pub fn BodyBvh.refit_simd(mut bvh: BodyBvh, verts: [f32], faces: [i32]) {
+    let n = bvh.num_nodes
+    if n == 0u64 {
+        return
+    }
+    let idx = n
+    while idx > 0u64 {
+        idx -= 1u64
+        let left = bvh.node_left[idx]
+        let right = bvh.node_right[idx]
+        let base = idx * 4u64
+        if left < 0i32 {
+            let start = (-(left + 1i32)).to_u64()
+            let end = right.to_u64()
+            let bmin = std.simd.f32x4.splat(std.f32.INFINITY)
+            let bmax = std.simd.f32x4.splat(std.f32.NEG_INFINITY)
+            for j in start..end {
+                let f = bvh.order[j].to_u64()
+                for c in 0u64..3u64 {
+                    let vid = faces[3u64 * f + c].to_u64()
+                    let p = std.simd.f32x4.from_array([
+                        verts[3u64 * vid],
+                        verts[3u64 * vid + 1u64],
+                        verts[3u64 * vid + 2u64],
+                        0.0f32,
+                    ])
+                    bmin = std.simd.f32x4.min(bmin, p)
+                    bmax = std.simd.f32x4.max(bmax, p)
+                }
+            }
+            let lo_arr = std.simd.f32x4.to_array(bmin)
+            let hi_arr = std.simd.f32x4.to_array(bmax)
+            bvh.nodes_lo[base] = lo_arr[0u64]
+            bvh.nodes_lo[base + 1u64] = lo_arr[1u64]
+            bvh.nodes_lo[base + 2u64] = lo_arr[2u64]
+            bvh.nodes_lo[base + 3u64] = left.to_f32()
+            bvh.nodes_hi[base] = hi_arr[0u64]
+            bvh.nodes_hi[base + 1u64] = hi_arr[1u64]
+            bvh.nodes_hi[base + 2u64] = hi_arr[2u64]
+            bvh.nodes_hi[base + 3u64] = right.to_f32()
+        } else {
+            let l_base = left.to_u64() * 4u64
+            let r_base = right.to_u64() * 4u64
+            let lo_l = std.simd.f32x4.load_slice(bvh.nodes_lo.view_of(), l_base)
+            let lo_r = std.simd.f32x4.load_slice(bvh.nodes_lo.view_of(), r_base)
+            let hi_l = std.simd.f32x4.load_slice(bvh.nodes_hi.view_of(), l_base)
+            let hi_r = std.simd.f32x4.load_slice(bvh.nodes_hi.view_of(), r_base)
+            let bmin = std.simd.f32x4.min(lo_l, lo_r)
+            let bmax = std.simd.f32x4.max(hi_l, hi_r)
+            let lo_arr = std.simd.f32x4.to_array(bmin)
+            let hi_arr = std.simd.f32x4.to_array(bmax)
+            bvh.nodes_lo[base] = lo_arr[0u64]
+            bvh.nodes_lo[base + 1u64] = lo_arr[1u64]
+            bvh.nodes_lo[base + 2u64] = lo_arr[2u64]
+            bvh.nodes_lo[base + 3u64] = left.to_f32()
+            bvh.nodes_hi[base] = hi_arr[0u64]
+            bvh.nodes_hi[base + 1u64] = hi_arr[1u64]
+            bvh.nodes_hi[base + 2u64] = hi_arr[2u64]
+            bvh.nodes_hi[base + 3u64] = right.to_f32()
+        }
+    }
+}
+
+// --- Blood CPU f64 Ambiguous-Ray Fallback & Exact Closest-Point Query ---
+
+priv fn box_dist_sq_f32(p: nedo_metal.math_util.Vec3, lo: nedo_metal.math_util.Vec3, hi: nedo_metal.math_util.Vec3) -> f32 {
+    let dx = std.f32.max(0.0f32, std.f32.max(lo.x - p.x, p.x - hi.x))
+    let dy = std.f32.max(0.0f32, std.f32.max(lo.y - p.y, p.y - hi.y))
+    let dz = std.f32.max(0.0f32, std.f32.max(lo.z - p.z, p.z - hi.z))
+    dx * dx + dy * dy + dz * dz
+}
+
+priv fn barycentric_f32(
+    a: nedo_metal.math_util.Vec3,
+    b: nedo_metal.math_util.Vec3,
+    c: nedo_metal.math_util.Vec3,
+    p: nedo_metal.math_util.Vec3,
+) -> (f32, f32) {
+    let ab = nedo_metal.math_util.v3_sub(b, a)
+    let ac = nedo_metal.math_util.v3_sub(c, a)
+    let ap = nedo_metal.math_util.v3_sub(p, a)
+    let d1 = nedo_metal.math_util.v3_dot(ab, ap)
+    let d2 = nedo_metal.math_util.v3_dot(ac, ap)
+    if d1 <= 0.0f32 && d2 <= 0.0f32 {
+        return (1.0f32, 0.0f32)
+    }
+    let bp = nedo_metal.math_util.v3_sub(p, b)
+    let d3 = nedo_metal.math_util.v3_dot(ab, bp)
+    let d4 = nedo_metal.math_util.v3_dot(ac, bp)
+    if d3 >= 0.0f32 && d4 <= d3 {
+        return (0.0f32, 1.0f32)
+    }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0f32 && d1 >= 0.0f32 && d3 <= 0.0f32 {
+        let v = d1 / (d1 - d3)
+        return (1.0f32 - v, v)
+    }
+    let cp = nedo_metal.math_util.v3_sub(p, c)
+    let d5 = nedo_metal.math_util.v3_dot(ab, cp)
+    let d6 = nedo_metal.math_util.v3_dot(ac, cp)
+    if d6 >= 0.0f32 && d5 <= d6 {
+        return (0.0f32, 0.0f32)
+    }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0f32 && d2 >= 0.0f32 && d6 <= 0.0f32 {
+        let w = d2 / (d2 - d6)
+        return (1.0f32 - w, 0.0f32)
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0f32 && d4 >= d3 && d5 >= d6 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        let v = 1.0f32 - w
+        return (1.0f32 - v - w, v)
+    }
+    let inv = 1.0f32 / (va + vb + vc)
+    let v = vb * inv
+    let w = vc * inv
+    (1.0f32 - v - w, v)
+}
+
+// Watertight f64 ray-triangle intersection (Woop-Benthin-Wald / Warp f64 fallback).
+// Returns: 1 = hit, 0 = miss, -1 = exact boundary ambiguity (retry with alternate ray).
+priv fn ray_hit_f64(
+    a: nedo_metal.math_util.Vec3d,
+    b: nedo_metal.math_util.Vec3d,
+    c: nedo_metal.math_util.Vec3d,
+    ray: nedo_metal.math_util.Vec3d,
+) -> i32 {
+    let sz = ray.z / ray.y
+    let sx = ray.x / ray.y
+    let sax = a.z - sz * a.y
+    let say = a.x - sx * a.y
+    let sbx = b.z - sz * b.y
+    let sby = b.x - sx * b.y
+    let scx = c.z - sz * c.y
+    let scy = c.x - sx * c.y
+
+    let u = scx * sby - scy * sbx
+    let v = sax * scy - say * scx
+    let w = sbx * say - sby * sax
+
+    if u == 0.0 || v == 0.0 || w == 0.0 {
+        return -1i32
+    }
+    let min_uvw = std.f64.min(u, std.f64.min(v, w))
+    let max_uvw = std.f64.max(u, std.f64.max(v, w))
+    if min_uvw < 0.0 && max_uvw > 0.0 {
+        return 0i32
+    }
+    let det = u + v + w
+    if det == 0.0 {
+        return 0i32
+    }
+    let inv_y = 1.0 / ray.y
+    let t = u * (inv_y * a.y) + v * (inv_y * b.y) + w * (inv_y * c.y)
+    if t == 0.0 {
+        return -1i32
+    }
+    if (t > 0.0) == (det > 0.0) { 1i32 } else { 0i32 }
+}
+
+priv fn ray_hits_aabb_f64(
+    p: nedo_metal.math_util.Vec3d,
+    lo: nedo_metal.math_util.Vec3d,
+    hi: nedo_metal.math_util.Vec3d,
+    inv_ray: nedo_metal.math_util.Vec3d,
+) -> bool {
+    let nx = (lo.x - p.x) * inv_ray.x
+    let fx = (hi.x - p.x) * inv_ray.x
+    let ny = (lo.y - p.y) * inv_ray.y
+    let fy = (hi.y - p.y) * inv_ray.y
+    let nz = (lo.z - p.z) * inv_ray.z
+    let fz = (hi.z - p.z) * inv_ray.z
+    let tmin = std.f64.max(0.0, std.f64.max(std.f64.min(nx, fx), std.f64.max(std.f64.min(ny, fy), std.f64.min(nz, fz))))
+    let tmax = std.f64.min(std.f64.max(nx, fx), std.f64.min(std.f64.max(ny, fy), std.f64.max(nz, fz)))
+    tmin <= tmax
+}
+
+@derive(Copy, Eq)
+pub struct SignedQueryHit {
+    pub face: i32
+    pub u: f32
+    pub v: f32
+    pub sign: f32
+}
+
+// Complete CPU signed closest-point query with f64 watertight ray-parity fallback.
+// Invoked ONLY when the Metal kernel flags an ambiguous ray hit (`results[4*i] < 0`).
+pub fn BodyBvh.query_cpu_f64(
+    bvh: BodyBvh,
+    p: nedo_metal.math_util.Vec3,
+    body_verts: [f32],
+    body_faces: [i32],
+    hint_face: i32,
+) -> SignedQueryHit {
+    // Pass 1: closest point on mesh
+    let best: f32 = 1.0e16f32
+    if hint_face >= 0i32 {
+        let f = hint_face.to_u64()
+        let v0 = nedo_metal.math_util.v3_at(body_verts, body_faces[3u64 * f].to_u64())
+        let d = nedo_metal.math_util.v3_sub(v0, p)
+        best = nedo_metal.math_util.v3_dot(d, d) * 1.01f32 + 1.0e-6f32
+    }
+    let best_face: i32 = -1i32
+    let best_u: f32 = 0.0f32
+    let best_v: f32 = 0.0f32
+
+    let stack: [i32; 64] = [0i32; 64]
+    let top: u64 = 1u64
+    stack[0u64] = bvh.root
+    while top > 0u64 {
+        top -= 1u64
+        let node = stack[top].to_u64()
+        let base = node * 4u64
+        let lo = nedo_metal.math_util.v3(bvh.nodes_lo[base], bvh.nodes_lo[base + 1u64], bvh.nodes_lo[base + 2u64])
+        let hi = nedo_metal.math_util.v3(bvh.nodes_hi[base], bvh.nodes_hi[base + 1u64], bvh.nodes_hi[base + 2u64])
+        if box_dist_sq_f32(p, lo, hi) > best {
+            continue
+        }
+        let left = bvh.node_left[node]
+        let right = bvh.node_right[node]
+        if left >= 0i32 {
+            let lb = left.to_u64() * 4u64
+            let rb = right.to_u64() * 4u64
+            let dl = box_dist_sq_f32(
+                p,
+                nedo_metal.math_util.v3(bvh.nodes_lo[lb], bvh.nodes_lo[lb + 1u64], bvh.nodes_lo[lb + 2u64]),
+                nedo_metal.math_util.v3(bvh.nodes_hi[lb], bvh.nodes_hi[lb + 1u64], bvh.nodes_hi[lb + 2u64]),
+            )
+            let dr = box_dist_sq_f32(
+                p,
+                nedo_metal.math_util.v3(bvh.nodes_lo[rb], bvh.nodes_lo[rb + 1u64], bvh.nodes_lo[rb + 2u64]),
+                nedo_metal.math_util.v3(bvh.nodes_hi[rb], bvh.nodes_hi[rb + 1u64], bvh.nodes_hi[rb + 2u64]),
+            )
+            if dl < dr {
+                if dr < best { stack[top] = right; top += 1u64 }
+                if dl < best { stack[top] = left; top += 1u64 }
+            } else {
+                if dl < best { stack[top] = left; top += 1u64 }
+                if dr < best { stack[top] = right; top += 1u64 }
+            }
+            continue
+        }
+        let start = (-(left + 1i32)).to_u64()
+        let end = right.to_u64()
+        for j in start..end {
+            let f = bvh.order[j]
+            let fu = f.to_u64()
+            let a = nedo_metal.math_util.v3_at(body_verts, body_faces[3u64 * fu].to_u64())
+            let b = nedo_metal.math_util.v3_at(body_verts, body_faces[3u64 * fu + 1u64].to_u64())
+            let c = nedo_metal.math_util.v3_at(body_verts, body_faces[3u64 * fu + 2u64].to_u64())
+            let ab = nedo_metal.math_util.v3_sub(b, a)
+            let ac = nedo_metal.math_util.v3_sub(c, a)
+            let bc = nedo_metal.math_util.v3_sub(c, b)
+            let n = nedo_metal.math_util.v3_cross(ab, ac)
+            let denom = nedo_metal.math_util.v3_dot(ab, ab) + nedo_metal.math_util.v3_dot(ac, ac) + nedo_metal.math_util.v3_dot(bc, bc)
+            if nedo_metal.math_util.v3_norm(n) / denom < 1.0e-6f32 {
+                continue
+            }
+            let (cu, cv) = barycentric_f32(a, b, c, p)
+            let cw = 1.0f32 - cu - cv
+            let dx = cu * a.x + cv * b.x + cw * c.x - p.x
+            let dy = cu * a.y + cv * b.y + cw * c.y - p.y
+            let dz = cu * a.z + cv * b.z + cw * c.z - p.z
+            let dist = dx * dx + dy * dy + dz * dz
+            if dist < best {
+                best = dist
+                best_face = f
+                best_u = cu
+                best_v = cv
+            }
+        }
+    }
+
+    if best_face < 0i32 {
+        return SignedQueryHit { face: -1i32, u: 0.0f32, v: 0.0f32, sign: 1.0f32 }
+    }
+
+    // Pass 2: f64 watertight parity ray count (primary Warp ray first, then deterministic backup rays if still exact edge/vertex hit).
+    let rays = [
+        nedo_metal.math_util.v3d(
+            std.f32.from_bits(RAY_X_BITS).to_f64(),
+            std.f32.from_bits(RAY_Y_BITS).to_f64(),
+            std.f32.from_bits(RAY_Z_BITS).to_f64(),
+        ),
+        nedo_metal.math_util.v3d(0.6180339887498949, 0.7861513777574233, 0.3819660112501051),
+        nedo_metal.math_util.v3d(0.4142135623730951, 0.7320508075688772, 0.5411961001461970),
+        nedo_metal.math_util.v3d(0.3141592653589793, 0.8920620580763856, 0.2718281828459045),
+    ]
+    let pd = nedo_metal.math_util.v3d_from_f32(p)
+    let sign: f32 = 1.0f32
+    for ray in rays {
+        let inv_ray = nedo_metal.math_util.v3d(1.0 / ray.x, 1.0 / ray.y, 1.0 / ray.z)
+        let hits: i32 = 0i32
+        let uncertain = false
+        top = 1u64
+        stack[0u64] = bvh.root
+        while top > 0u64 {
+            top -= 1u64
+            let node = stack[top].to_u64()
+            let base = node * 4u64
+            let lo = nedo_metal.math_util.v3d(bvh.nodes_lo[base].to_f64(), bvh.nodes_lo[base + 1u64].to_f64(), bvh.nodes_lo[base + 2u64].to_f64())
+            let hi = nedo_metal.math_util.v3d(bvh.nodes_hi[base].to_f64(), bvh.nodes_hi[base + 1u64].to_f64(), bvh.nodes_hi[base + 2u64].to_f64())
+            if !ray_hits_aabb_f64(pd, lo, hi, inv_ray) {
+                continue
+            }
+            let left = bvh.node_left[node]
+            let right = bvh.node_right[node]
+            if left >= 0i32 {
+                stack[top] = left
+                top += 1u64
+                stack[top] = right
+                top += 1u64
+                continue
+            }
+            let start = (-(left + 1i32)).to_u64()
+            let end = right.to_u64()
+            for j in start..end {
+                let fu = bvh.order[j].to_u64()
+                let a = nedo_metal.math_util.v3d_sub(nedo_metal.math_util.v3d_from_f32(nedo_metal.math_util.v3_at(body_verts, body_faces[3u64 * fu].to_u64())), pd)
+                let b = nedo_metal.math_util.v3d_sub(nedo_metal.math_util.v3d_from_f32(nedo_metal.math_util.v3_at(body_verts, body_faces[3u64 * fu + 1u64].to_u64())), pd)
+                let c = nedo_metal.math_util.v3d_sub(nedo_metal.math_util.v3d_from_f32(nedo_metal.math_util.v3_at(body_verts, body_faces[3u64 * fu + 2u64].to_u64())), pd)
+                let h = ray_hit_f64(a, b, c, ray)
+                if h < 0i32 {
+                    uncertain = true
+                    break
+                }
+                hits += h
+            }
+            if uncertain {
+                break
+            }
+        }
+        if !uncertain {
+            sign = if (hits % 2i32) != 0i32 { -1.0f32 } else { 1.0f32 }
+            break
+        }
+    }
+
+    SignedQueryHit {
+        face: best_face,
+        u: 1.0f32 - best_v - (1.0f32 - best_u - best_v),
+        v: best_v,
+        sign,
+    }
+}
+
+// --- Moving-body contact plane assembly + Metal signed-query runner ---
+
+pub struct BodyPlanesHost {
+    pub points: Vec<f32>   // [num_verts * 3]
+    pub motion: Vec<f32>   // [num_verts * 3]
+    pub normals: Vec<f32>  // [num_verts * 3]
+    pub fallback_count: u64
+}
+
+pub fn assemble_body_planes(
+    bvh: BodyBvh,
+    cloth_x: [f32],
+    num_cloth_verts: u64,
+    body_now: [f32],
+    body_next: [f32],
+    body_faces: [i32],
+    metal_results: [f32], // [num_cloth_verts * 4]
+    mut hint: Vec<i32>,
+) -> BodyPlanesHost {
+    let points = Vec.with_capacity<f32>(num_cloth_verts * 3u64)
+    let motion = Vec.with_capacity<f32>(num_cloth_verts * 3u64)
+    let normals = Vec.with_capacity<f32>(num_cloth_verts * 3u64)
+    let fallback_count: u64 = 0u64
+
+    for i in 0u64..num_cloth_verts {
+        let px = nedo_metal.math_util.v3_at(cloth_x, i)
+        let m_face_f = metal_results[4u64 * i]
+        let hit = if m_face_f >= 0.0f32 {
+            SignedQueryHit {
+                face: m_face_f.to_i32(),
+                u: metal_results[4u64 * i + 1u64],
+                v: metal_results[4u64 * i + 2u64],
+                sign: metal_results[4u64 * i + 3u64],
+            }
+        } else {
+            fallback_count += 1u64
+            bvh.query_cpu_f64(px, body_next, body_faces, hint[i])
+        }
+
+        if hit.face < 0i32 {
+            points.push(px.x)
+            points.push(px.y - 1.0e8f32)
+            points.push(px.z)
+            motion.push(0.0f32)
+            motion.push(0.0f32)
+            motion.push(0.0f32)
+            normals.push(0.0f32)
+            normals.push(1.0f32)
+            normals.push(0.0f32)
+            hint[i] = -1i32
+        } else {
+            let f = hit.face.to_u64()
+            let ia = body_faces[3u64 * f].to_u64()
+            let ib = body_faces[3u64 * f + 1u64].to_u64()
+            let ic = body_faces[3u64 * f + 2u64].to_u64()
+            let pa = nedo_metal.math_util.v3_at(body_next, ia)
+            let pb = nedo_metal.math_util.v3_at(body_next, ib)
+            let pc = nedo_metal.math_util.v3_at(body_next, ic)
+            let qa = nedo_metal.math_util.v3_at(body_now, ia)
+            let qb = nedo_metal.math_util.v3_at(body_now, ib)
+            let qc = nedo_metal.math_util.v3_at(body_now, ic)
+            let u = hit.u
+            let v = hit.v
+            let w = 1.0f32 - u - v
+
+            let closest = nedo_metal.math_util.v3(
+                u * pa.x + v * pb.x + w * pc.x,
+                u * pa.y + v * pb.y + w * pc.y,
+                u * pa.z + v * pb.z + w * pc.z,
+            )
+            let rel = nedo_metal.math_util.v3_sub(px, closest)
+            let len = nedo_metal.math_util.v3_norm(rel)
+            let normal = if len > 1.0e-7f32 {
+                nedo_metal.math_util.v3_scale(rel, hit.sign / len)
+            } else {
+                let fn_v = nedo_metal.math_util.v3_cross(nedo_metal.math_util.v3_sub(pb, pa), nedo_metal.math_util.v3_sub(pc, pa))
+                let fn_len = nedo_metal.math_util.v3_norm(fn_v)
+                if fn_len > 0.0f32 {
+                    nedo_metal.math_util.v3_scale(fn_v, 1.0f32 / fn_len)
+                } else {
+                    nedo_metal.math_util.v3(0.0f32, 1.0f32, 0.0f32)
+                }
+            }
+            let mot = nedo_metal.math_util.v3(
+                (pa.x - qa.x) * u + (pb.x - qb.x) * v + (pc.x - qc.x) * w,
+                (pa.y - qa.y) * u + (pb.y - qb.y) * v + (pc.y - qc.y) * w,
+                (pa.z - qa.z) * u + (pb.z - qb.z) * v + (pc.z - qc.z) * w,
+            )
+            points.push(closest.x)
+            points.push(closest.y)
+            points.push(closest.z)
+            motion.push(mot.x)
+            motion.push(mot.y)
+            motion.push(mot.z)
+            normals.push(normal.x)
+            normals.push(normal.y)
+            normals.push(normal.z)
+            hint[i] = hit.face
+        }
+    }
+
+    BodyPlanesHost { points, motion, normals, fallback_count }
+}
+
+pub linear struct MetalBodyQuery {
+    pub num_cloth_verts: u64
+    pub root: i32
+    lib: nedo_metal.gpu.GpuLib
+    p_query: nedo_metal.gpu.GpuPipe
+    b_body_verts: nedo_metal.gpu.GpuBuf
+    b_body_faces: nedo_metal.gpu.GpuBuf
+    b_order: nedo_metal.gpu.GpuBuf
+    b_lo: nedo_metal.gpu.GpuBuf
+    b_hi: nedo_metal.gpu.GpuBuf
+    b_queries: nedo_metal.gpu.GpuBuf
+    b_hint: nedo_metal.gpu.GpuBuf
+    b_results: nedo_metal.gpu.GpuBuf
+}
+
+pub fn MetalBodyQuery.create(
+    shader_src: [u8],
+    bvh: BodyBvh,
+    num_body_verts: u64,
+    body_faces: [i32],
+    initial_cloth: [f32],
+    num_cloth_verts: u64,
+) -> MetalBodyQuery needs { nedo_metal.gpu.Gpu } fails { nedo_metal.gpu.GpuError } {
+    let lib = nedo_metal.gpu.Gpu.compile_library(shader_src, true)?
+    errdefer nedo_metal.gpu.Gpu.destroy_library(move lib)
+    let p_query = nedo_metal.gpu.Gpu.create_pipeline(lib, "nedo_signed_body_query")?
+    errdefer nedo_metal.gpu.Gpu.destroy_pipeline(move p_query)
+
+    let b_body_verts = nedo_metal.gpu.Gpu.create_buffer(num_body_verts * 3u64 * 4u64)?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move b_body_verts)
+    let b_body_faces = nedo_metal.gpu.create_buffer_i32(body_faces)?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move b_body_faces)
+    let b_order = nedo_metal.gpu.create_buffer_i32(bvh.order.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move b_order)
+    let b_lo = nedo_metal.gpu.Gpu.create_buffer(bvh.num_nodes * 4u64 * 4u64)?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move b_lo)
+    let b_hi = nedo_metal.gpu.Gpu.create_buffer(bvh.num_nodes * 4u64 * 4u64)?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move b_hi)
+
+    let query_order = nedo_metal.math_util.morton_order(initial_cloth, num_cloth_verts)
+    let b_queries = nedo_metal.gpu.create_buffer_i32(query_order.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move b_queries)
+    let b_hint = nedo_metal.gpu.Gpu.create_buffer(num_cloth_verts * 4u64)?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move b_hint)
+    let b_results = nedo_metal.gpu.Gpu.create_buffer(num_cloth_verts * 4u64 * 4u64)?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move b_results)
+
+    MetalBodyQuery {
+        num_cloth_verts,
+        root: bvh.root,
+        lib,
+        p_query,
+        b_body_verts,
+        b_body_faces,
+        b_order,
+        b_lo,
+        b_hi,
+        b_queries,
+        b_hint,
+        b_results,
+    }
+}
+
+pub fn MetalBodyQuery.destroy(move q: MetalBodyQuery) needs { nedo_metal.gpu.Gpu } {
+    let MetalBodyQuery {
+        num_cloth_verts: _,
+        root: _,
+        lib,
+        p_query,
+        b_body_verts,
+        b_body_faces,
+        b_order,
+        b_lo,
+        b_hi,
+        b_queries,
+        b_hint,
+        b_results,
+    } = move q
+    nedo_metal.gpu.Gpu.destroy_buffer(move b_results)
+    nedo_metal.gpu.Gpu.destroy_buffer(move b_hint)
+    nedo_metal.gpu.Gpu.destroy_buffer(move b_queries)
+    nedo_metal.gpu.Gpu.destroy_buffer(move b_hi)
+    nedo_metal.gpu.Gpu.destroy_buffer(move b_lo)
+    nedo_metal.gpu.Gpu.destroy_buffer(move b_order)
+    nedo_metal.gpu.Gpu.destroy_buffer(move b_body_faces)
+    nedo_metal.gpu.Gpu.destroy_buffer(move b_body_verts)
+    nedo_metal.gpu.Gpu.destroy_pipeline(move p_query)
+    nedo_metal.gpu.Gpu.destroy_library(move lib)
+}
+
+pub fn MetalBodyQuery.run(
+    q: MetalBodyQuery,
+    cloth_x_buf: nedo_metal.gpu.GpuBuf,
+    bvh: BodyBvh,
+    body_verts: [f32],
+    hint: [i32],
+) -> Vec<f32> needs { nedo_metal.gpu.Gpu } fails { nedo_metal.gpu.GpuError } {
+    nedo_metal.gpu.upload_f32(q.b_body_verts, 0u64, body_verts)?
+    nedo_metal.gpu.upload_f32(q.b_lo, 0u64, bvh.nodes_lo.view_of())?
+    nedo_metal.gpu.upload_f32(q.b_hi, 0u64, bvh.nodes_hi.view_of())?
+    nedo_metal.gpu.upload_i32(q.b_hint, 0u64, hint)?
+
+    let dc = nedo_metal.gpu.cmd_compute(
+        q.p_query,
+        q.num_cloth_verts.to_u32(),
+        64u32,
+        [
+            cloth_x_buf.raw_handle(),
+            q.b_body_verts.raw_handle(),
+            q.b_body_faces.raw_handle(),
+            q.b_order.raw_handle(),
+            q.b_lo.raw_handle(),
+            q.b_hi.raw_handle(),
+            q.b_queries.raw_handle(),
+            q.b_hint.raw_handle(),
+            q.b_results.raw_handle(),
+        ],
+    )
+    nedo_metal.gpu.cmd_push_i32(mut dc, q.num_cloth_verts.to_i32())
+    nedo_metal.gpu.cmd_push_i32(mut dc, q.root)
+    nedo_metal.gpu.Gpu.submit_batch([dc], true)?
+    nedo_metal.gpu.download_f32(q.b_results, 0u64, q.num_cloth_verts * 4u64)?
+}

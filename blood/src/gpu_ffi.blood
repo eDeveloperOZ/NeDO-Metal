@@ -1,0 +1,70 @@
+namespace nedo_metal.gpu_ffi
+
+// Flat C-ABI dispatch command matching `NedoDispatchCmd` in `ffi/metal_bridge.m`.
+// Zero padding: 8-byte fields first (208 bytes), twelve u32s (48 bytes), 64-byte inline payload.
+@derive(Eq)
+@repr(C)
+pub struct DispatchCmd {
+    pub pipeline: u64 = 0u64
+    pub buffers: [u64; 12] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    pub offsets: [u64; 12] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    pub blit_size: u64 = 0u64
+    pub op: u32 = 0u32
+    pub num_buffers: u32 = 0u32
+    pub grid_x: u32 = 1u32
+    pub grid_y: u32 = 1u32
+    pub grid_z: u32 = 1u32
+    pub tg_x: u32 = 1u32
+    pub tg_y: u32 = 1u32
+    pub tg_z: u32 = 1u32
+    pub inline_len: u32 = 0u32
+    pub tg_mem_bytes: u32 = 0u32
+    pub use_threadgroups: u32 = 0u32
+    pub fill_byte: u32 = 0u32
+    pub inline_bytes: [u8; 64] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+}
+
+pub extern service MetalBridge {
+    fn init(mut err_buf: [u8]) -> u64 = "nedo_metal_init"
+    fn destroy(ctx: u64) = "nedo_metal_destroy"
+    fn device_name(ctx: u64, mut out_buf: [u8]) -> std.ffi.CSize = "nedo_metal_device_name"
+    fn compile_library(
+        ctx: u64,
+        src: [u8],
+        safe_math: u32,
+        mut err_buf: [u8],
+    ) -> u64 = "nedo_metal_compile_library"
+    fn destroy_library(lib: u64) = "nedo_metal_destroy_library"
+    fn create_pipeline(
+        ctx: u64,
+        lib: u64,
+        fn_name: [u8],
+        mut err_buf: [u8],
+    ) -> u64 = "nedo_metal_create_pipeline"
+    fn destroy_pipeline(pipe: u64) = "nedo_metal_destroy_pipeline"
+    fn create_buffer(ctx: u64, size_bytes: std.ffi.CSize) -> u64 = "nedo_metal_create_buffer"
+    fn upload_buffer(buf: u64, dst_offset: std.ffi.CSize, data: [u8]) -> i32 = "nedo_metal_upload_buffer"
+    fn download_buffer(buf: u64, src_offset: std.ffi.CSize, mut data: [u8]) -> i32 = "nedo_metal_download_buffer"
+    fn upload_f32(buf: u64, dst_offset: std.ffi.CSize, data: [f32]) -> i32 = "nedo_metal_upload_f32"
+    fn download_f32(buf: u64, src_offset: std.ffi.CSize, mut data: [f32]) -> i32 = "nedo_metal_download_f32"
+    fn upload_i32(buf: u64, dst_offset: std.ffi.CSize, data: [i32]) -> i32 = "nedo_metal_upload_i32"
+    fn download_i32(buf: u64, src_offset: std.ffi.CSize, mut data: [i32]) -> i32 = "nedo_metal_download_i32"
+    fn upload_u32(buf: u64, dst_offset: std.ffi.CSize, data: [u32]) -> i32 = "nedo_metal_upload_u32"
+    fn download_u32(buf: u64, src_offset: std.ffi.CSize, mut data: [u32]) -> i32 = "nedo_metal_download_u32"
+    fn destroy_buffer(buf: u64) = "nedo_metal_destroy_buffer"
+    fn submit_batch(
+        ctx: u64,
+        cmds: [DispatchCmd],
+        wait_complete: u32,
+        mut err_buf: [u8],
+    ) -> i32 = "nedo_metal_submit_batch"
+}

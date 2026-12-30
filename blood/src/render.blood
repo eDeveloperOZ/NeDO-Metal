@@ -1,0 +1,557 @@
+namespace nedo_metal.render
+
+// Native Blood software Z-buffer triangle rasterizer piping raw RGB24 frames directly to ffmpeg.
+
+@derive(Eq, Show)
+pub enum RenderError {
+    FfmpegFailed { message: str }
+    InvalidInput { message: str }
+}
+
+priv fn clamp_u8(v: f32) -> u8 {
+    if v <= 0.0f32 {
+        0u8
+    } else if v >= 255.0f32 {
+        255u8
+    } else {
+        v.to_u8()
+    }
+}
+
+priv fn set_pixel(mut rgb: Vec<u8>, width: u64, height: u64, x: i64, y: i64, r: u8, g: u8, b: u8) {
+    if x < 0i64 || y < 0i64 {
+        return
+    }
+    let ux = x.to_u64()
+    let uy = y.to_u64()
+    if ux >= width || uy >= height {
+        return
+    }
+    let off = (uy * width + ux) * 3u64
+    rgb[off] = r
+    rgb[off + 1u64] = g
+    rgb[off + 2u64] = b
+}
+
+priv fn draw_disc(mut rgb: Vec<u8>, width: u64, height: u64, cx: i64, cy: i64, radius: i64, r: u8, g: u8, b: u8) {
+    let r2 = radius * radius
+    let dy = -radius
+    while dy <= radius {
+        let dx = -radius
+        while dx <= radius {
+            if dx * dx + dy * dy <= r2 {
+                set_pixel(mut rgb, width, height, cx + dx, cy + dy, r, g, b)
+            }
+            dx += 1i64
+        }
+        dy += 1i64
+    }
+}
+
+// Rasterize one flat-shaded or Gouraud-shaded triangle into an RGB24 + float Z-buffer.
+priv fn rasterize_triangle(
+    mut rgb: Vec<u8>,
+    mut depth: Vec<f32>,
+    width: u64,
+    height: u64,
+    p: nedo_metal.math_util.Vec3,
+    q: nedo_metal.math_util.Vec3,
+    r: nedo_metal.math_util.Vec3,
+    la: f32,
+    lb: f32,
+    lc: f32,
+    cr: f32,
+    cg: f32,
+    cb: f32,
+) {
+    let qx = q.x - p.x
+    let qy = q.y - p.y
+    let rx = r.x - p.x
+    let ry = r.y - p.y
+    let det = qx * ry - qy * rx
+    if det.abs() < 1.0e-9f32 {
+        return
+    }
+    let inv_det = 1.0f32 / det
+    let min_x_f = std.f32.min(p.x, std.f32.min(q.x, r.x)).floor()
+    let max_x_f = std.f32.max(p.x, std.f32.max(q.x, r.x)).ceil() + 1.0f32
+    let min_y_f = std.f32.min(p.y, std.f32.min(q.y, r.y)).floor()
+    let max_y_f = std.f32.max(p.y, std.f32.max(q.y, r.y)).ceil() + 1.0f32
+
+    let w_f = width.to_f32()
+    let h_f = height.to_f32()
+    if max_x_f <= 0.0f32 || min_x_f >= w_f || max_y_f <= 0.0f32 || min_y_f >= h_f {
+        return
+    }
+    let x0 = std.f32.max(0.0f32, min_x_f).to_u64()
+    let x1 = std.f32.min(w_f, max_x_f).to_u64()
+    let y0 = std.f32.max(0.0f32, min_y_f).to_u64()
+    let y1 = std.f32.min(h_f, max_y_f).to_u64()
+
+    for y in y0..y1 {
+        let dy = y.to_f32() + 0.5f32 - p.y
+        let row_off = y * width
+        for x in x0..x1 {
+            let dx = x.to_f32() + 0.5f32 - p.x
+            let v = (dx * ry - dy * rx) * inv_det
+            let w = (qx * dy - qy * dx) * inv_det
+            let u = 1.0f32 - v - w
+            if u >= 0.0f32 && v >= 0.0f32 && w >= 0.0f32 {
+                let z = u * p.z + v * q.z + w * r.z
+                let pi = row_off + x
+                if z > depth[pi] {
+                    depth[pi] = z
+                    let shade = u * la + v * lb + w * lc
+                    let off = pi * 3u64
+                    rgb[off] = clamp_u8(cr * shade)
+                    rgb[off + 1u64] = clamp_u8(cg * shade)
+                    rgb[off + 2u64] = clamp_u8(cb * shade)
+                }
+            }
+        }
+    }
+}
+
+priv fn spawn_ffmpeg_writer(
+    output_path: str,
+    width: u64,
+    height: u64,
+    fps: u64,
+) -> std.sys.PipeChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args.push("-y")
+    cmd.args.push("-loglevel")
+    cmd.args.push("error")
+    cmd.args.push("-f")
+    cmd.args.push("rawvideo")
+    cmd.args.push("-pix_fmt")
+    cmd.args.push("rgb24")
+    cmd.args.push("-s")
+    cmd.args.push("${width}x${height}")
+    cmd.args.push("-r")
+    cmd.args.push("$fps")
+    cmd.args.push("-i")
+    cmd.args.push("-")
+    cmd.args.push("-c:v")
+    cmd.args.push("libx264")
+    cmd.args.push("-pix_fmt")
+    cmd.args.push("yuv420p")
+    cmd.args.push("-movflags")
+    cmd.args.push("+faststart")
+    cmd.args.push(output_path.clone())
+    std.sys.spawn_stdin(cmd)?
+}
+
+// ============================================================================
+// 1. Hanging Cloth Renderer (800 x 640 @ 30 FPS)
+// ============================================================================
+
+pub fn render_hanging_cloth_mp4(
+    frames: [Vec<f32>],
+    faces: [i32],
+    num_faces: u64,
+    pinned: [u32],
+    output_path: str,
+) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, RenderError } {
+    if frames.len() == 0u64 {
+        fail RenderError.InvalidInput { message: "no frames to render" }
+    }
+    let parent = std.path.parent(output_path) ?? ""
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+
+    let width: u64 = 800u64
+    let height: u64 = 640u64
+    let fps: u64 = 30u64
+    let dt: f64 = 1.0 / 300.0
+
+    let view_raw = nedo_metal.math_util.v3(0.84f32, 0.58f32, 1.5f32)
+    let view = nedo_metal.math_util.v3_scale(view_raw, 1.0f32 / nedo_metal.math_util.v3_norm(view_raw))
+    let right_raw = nedo_metal.math_util.v3_cross(nedo_metal.math_util.v3(0.0f32, 1.0f32, 0.0f32), view)
+    let right = nedo_metal.math_util.v3_scale(right_raw, 1.0f32 / nedo_metal.math_util.v3_norm(right_raw))
+    let up = nedo_metal.math_util.v3_cross(view, right)
+    let neg_up = nedo_metal.math_util.v3_scale(up, -1.0f32)
+    let light = nedo_metal.math_util.v3(0.3f32, 0.8f32, 0.52f32)
+
+    let nv = frames[0u64].len() / 3u64
+    // Compute global 2D projection bounds across all frames.
+    let lo_x: f32 = std.f32.INFINITY
+    let lo_y: f32 = std.f32.INFINITY
+    let hi_x: f32 = std.f32.NEG_INFINITY
+    let hi_y: f32 = std.f32.NEG_INFINITY
+    for f in 0u64..frames.len() {
+        let fr = frames[f]
+        for v in 0u64..nv {
+            let p = nedo_metal.math_util.v3_at(fr.view_of(), v)
+            let px = nedo_metal.math_util.v3_dot(p, right)
+            let py = nedo_metal.math_util.v3_dot(p, neg_up)
+            lo_x = std.f32.min(lo_x, px)
+            lo_y = std.f32.min(lo_y, py)
+            hi_x = std.f32.max(hi_x, px)
+            hi_y = std.f32.max(hi_y, py)
+        }
+    }
+    let sx = (width.to_f32() - 120.0f32) / std.f32.max(hi_x - lo_x, 1.0e-6f32)
+    let sy = (height.to_f32() - 120.0f32) / std.f32.max(hi_y - lo_y, 1.0e-6f32)
+    let scale = std.f32.min(sx, sy)
+    let off_x = width.to_f32() * 0.5f32 - scale * (hi_x + lo_x) * 0.5f32
+    let off_y = height.to_f32() * 0.5f32 - scale * (hi_y + lo_y) * 0.5f32
+
+    // Material checkerboard palette from frame 0.
+    let f0 = frames[0u64]
+    let face_r = Vec.with_capacity<f32>(num_faces)
+    let face_g = Vec.with_capacity<f32>(num_faces)
+    let face_b = Vec.with_capacity<f32>(num_faces)
+    for fi in 0u64..num_faces {
+        let a = nedo_metal.math_util.v3_at(f0.view_of(), faces[3u64 * fi].to_u64())
+        let b = nedo_metal.math_util.v3_at(f0.view_of(), faces[3u64 * fi + 1u64].to_u64())
+        let c = nedo_metal.math_util.v3_at(f0.view_of(), faces[3u64 * fi + 2u64].to_u64())
+        let cx = (a.x + b.x + c.x) / 3.0f32
+        let cz = (a.z + b.z + c.z) / 3.0f32
+        let chk = (((cx + 0.5f32) * 8.0f32).floor().to_i64() + (cz * 8.0f32).floor().to_i64()) & 1i64
+        if chk == 0i64 {
+            face_r.push(55.0f32); face_g.push(141.0f32); face_b.push(174.0f32)
+        } else {
+            face_r.push(143.0f32); face_g.push(202.0f32); face_b.push(208.0f32)
+        }
+    }
+
+    let child = spawn_ffmpeg_writer(output_path, width, height, fps)?
+    let num_out_f = ((frames.len() - 1u64).to_f64() * dt * fps.to_f64()).round()
+    let num_out: u64 = if num_out_f < 1.0 { 1u64 } else { num_out_f.to_u64() }
+
+    let rgb = Vec.filled<u8>(width * height * 3u64, 0u8)
+    let depth = Vec.filled<f32>(width * height, std.f32.NEG_INFINITY)
+    let proj = Vec.filled<nedo_metal.math_util.Vec3>(nv, nedo_metal.math_util.v3_zero())
+
+    for out_i in 0u64..num_out {
+        let f_idx: u64 = if num_out <= 1u64 {
+            0u64
+        } else {
+            ((out_i.to_f64() * (frames.len() - 1u64).to_f64()) / (num_out - 1u64).to_f64()).round().to_u64()
+        }
+        let fr = frames[f_idx]
+        for v in 0u64..nv {
+            let p = nedo_metal.math_util.v3_at(fr.view_of(), v)
+            let sx_v = nedo_metal.math_util.v3_dot(p, right) * scale + off_x
+            let sy_v = nedo_metal.math_util.v3_dot(p, neg_up) * scale + off_y
+            let sz_v = nedo_metal.math_util.v3_dot(p, view)
+            proj[v] = nedo_metal.math_util.v3(sx_v, sy_v, sz_v)
+        }
+        // Clear canvas (246, 245, 241) and Z-buffer
+        for pi in 0u64..(width * height) {
+            depth[pi] = std.f32.NEG_INFINITY
+            rgb[pi * 3u64] = 246u8
+            rgb[pi * 3u64 + 1u64] = 245u8
+            rgb[pi * 3u64 + 2u64] = 241u8
+        }
+        for fi in 0u64..num_faces {
+            let i0 = faces[3u64 * fi].to_u64()
+            let i1 = faces[3u64 * fi + 1u64].to_u64()
+            let i2 = faces[3u64 * fi + 2u64].to_u64()
+            let a = nedo_metal.math_util.v3_at(fr.view_of(), i0)
+            let b = nedo_metal.math_util.v3_at(fr.view_of(), i1)
+            let c = nedo_metal.math_util.v3_at(fr.view_of(), i2)
+            let n = nedo_metal.math_util.v3_cross(nedo_metal.math_util.v3_sub(b, a), nedo_metal.math_util.v3_sub(c, a))
+            let nlen = std.f32.max(nedo_metal.math_util.v3_norm(n), 1.0e-12f32)
+            let nu = nedo_metal.math_util.v3_scale(n, 1.0f32 / nlen)
+            let shade = 0.58f32 + 0.42f32 * nedo_metal.math_util.v3_dot(nu, light).abs()
+            rasterize_triangle(
+                mut rgb,
+                mut depth,
+                width,
+                height,
+                proj[i0],
+                proj[i1],
+                proj[i2],
+                shade,
+                shade,
+                shade,
+                face_r[fi],
+                face_g[fi],
+                face_b[fi],
+            )
+        }
+        for v in 0u64..nv {
+            if pinned[v] != 0u32 {
+                draw_disc(mut rgb, width, height, proj[v].x.round().to_i64(), proj[v].y.round().to_i64(), 5i64, 164u8, 61u8, 40u8)
+            }
+        }
+        child.write_all(rgb.view_of()) catch {
+            e => {
+                child.abort()
+                fail e
+            }
+        }
+    }
+    let exit = child.close_exit()?
+    match exit {
+        std.sys.Exit.Code(0u8) => ()
+        _ => fail RenderError.FfmpegFailed { message: "ffmpeg exited with non-zero status" }
+    }
+}
+
+// ============================================================================
+// 2. Two-Layers Dual-View Renderer (1280 x 720 @ 30 FPS)
+// ============================================================================
+
+priv fn median_f32(move vals: Vec<f32>) -> f32 {
+    if vals.is_empty() {
+        return 0.0f32
+    }
+    vals.sort_by { (a: f32, b: f32) -> Ordering =>
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    }
+    let n = vals.len()
+    if n % 2u64 == 1u64 {
+        vals[n / 2u64]
+    } else {
+        0.5f32 * (vals[n / 2u64 - 1u64] + vals[n / 2u64])
+    }
+}
+
+priv fn render_panel(
+    verts: [f32],
+    num_verts: u64,
+    faces: [i32],
+    num_faces: u64,
+    face_r: [f32],
+    face_g: [f32],
+    face_b: [f32],
+    center: nedo_metal.math_util.Vec3,
+    dir_raw: nedo_metal.math_util.Vec3,
+    scale: f32,
+    width: u64,
+    height: u64,
+) -> Vec<u8> {
+    let dir = nedo_metal.math_util.v3_scale(dir_raw, 1.0f32 / nedo_metal.math_util.v3_norm(dir_raw))
+    let right_raw = nedo_metal.math_util.v3_cross(nedo_metal.math_util.v3(0.0f32, 1.0f32, 0.0f32), dir)
+    let right = nedo_metal.math_util.v3_scale(right_raw, 1.0f32 / nedo_metal.math_util.v3_norm(right_raw))
+    let up = nedo_metal.math_util.v3_cross(dir, right)
+    let neg_up = nedo_metal.math_util.v3_scale(up, -1.0f32)
+    let light = nedo_metal.math_util.v3(-0.35f32, 0.70f32, 0.62f32)
+
+    // Smooth vertex normals (area-weighted)
+    let nx = Vec.filled<f32>(num_verts, 0.0f32)
+    let ny = Vec.filled<f32>(num_verts, 0.0f32)
+    let nz = Vec.filled<f32>(num_verts, 0.0f32)
+    for fi in 0u64..num_faces {
+        let i0 = faces[3u64 * fi].to_u64()
+        let i1 = faces[3u64 * fi + 1u64].to_u64()
+        let i2 = faces[3u64 * fi + 2u64].to_u64()
+        let a = nedo_metal.math_util.v3_at(verts, i0)
+        let b = nedo_metal.math_util.v3_at(verts, i1)
+        let c = nedo_metal.math_util.v3_at(verts, i2)
+        let fn_v = nedo_metal.math_util.v3_cross(nedo_metal.math_util.v3_sub(b, a), nedo_metal.math_util.v3_sub(c, a))
+        nx[i0] += fn_v.x; ny[i0] += fn_v.y; nz[i0] += fn_v.z
+        nx[i1] += fn_v.x; ny[i1] += fn_v.y; nz[i1] += fn_v.z
+        nx[i2] += fn_v.x; ny[i2] += fn_v.y; nz[i2] += fn_v.z
+    }
+
+    let lum = Vec.with_capacity<f32>(num_verts)
+    let proj = Vec.with_capacity<nedo_metal.math_util.Vec3>(num_verts)
+    let hw = width.to_f32() * 0.5f32
+    let hh = height.to_f32() * 0.5f32
+    for v in 0u64..num_verts {
+        let nv_raw = nedo_metal.math_util.v3(nx[v], ny[v], nz[v])
+        let nlen = std.f32.max(nedo_metal.math_util.v3_norm(nv_raw), 1.0e-12f32)
+        let nu = nedo_metal.math_util.v3_scale(nv_raw, 1.0f32 / nlen)
+        let flip = if nedo_metal.math_util.v3_dot(nu, dir) >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        let ndl = std.f32.clamp(nedo_metal.math_util.v3_dot(nu, light) * flip, 0.0f32, 1.0f32)
+        lum.push(0.52f32 + 0.48f32 * ndl)
+
+        let rel = nedo_metal.math_util.v3_sub(nedo_metal.math_util.v3_at(verts, v), center)
+        let px = nedo_metal.math_util.v3_dot(rel, right) * scale + hw
+        let py = nedo_metal.math_util.v3_dot(rel, neg_up) * scale + hh
+        let pz = nedo_metal.math_util.v3_dot(rel, dir)
+        proj.push(nedo_metal.math_util.v3(px, py, pz))
+    }
+
+    let rgb = Vec.filled<u8>(width * height * 3u64, 0u8)
+    let depth = Vec.filled<f32>(width * height, std.f32.NEG_INFINITY)
+    for pi in 0u64..(width * height) {
+        rgb[pi * 3u64] = 236u8
+        rgb[pi * 3u64 + 1u64] = 238u8
+        rgb[pi * 3u64 + 2u64] = 233u8
+    }
+    for fi in 0u64..num_faces {
+        let i0 = faces[3u64 * fi].to_u64()
+        let i1 = faces[3u64 * fi + 1u64].to_u64()
+        let i2 = faces[3u64 * fi + 2u64].to_u64()
+        rasterize_triangle(
+            mut rgb,
+            mut depth,
+            width,
+            height,
+            proj[i0],
+            proj[i1],
+            proj[i2],
+            lum[i0],
+            lum[i1],
+            lum[i2],
+            face_r[fi],
+            face_g[fi],
+            face_b[fi],
+        )
+    }
+    rgb
+}
+
+priv fn blit_panel(
+    mut canvas: Vec<u8>,
+    cw: u64,
+    panel: [u8],
+    pw: u64,
+    ph: u64,
+    ox: u64,
+    oy: u64,
+) {
+    for y in 0u64..ph {
+        let dst_row = ((oy + y) * cw + ox) * 3u64
+        let src_row = (y * pw) * 3u64
+        let row_bytes = pw * 3u64
+        for k in 0u64..row_bytes {
+            canvas[dst_row + k] = panel[src_row + k]
+        }
+    }
+}
+
+pub fn render_two_layers_mp4(
+    scene: nedo_metal.npy_npz.TwoLayersScene,
+    rollout_dir: str,
+    output_path: str,
+) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, nedo_metal.npy_npz.DataError, RenderError } {
+    let pos_bytes = std.sys.Fs.read(std.path.join(rollout_dir, "positions.npy"))?
+    let steps_bytes = std.sys.Fs.read(std.path.join(rollout_dir, "steps.npy"))?
+    let pos_npy = nedo_metal.npy_npz.parse_npy(pos_bytes.view_of())?
+    let steps_npy = nedo_metal.npy_npz.parse_npy(steps_bytes.view_of())?
+    let num_saved = steps_npy.shape[0u64]
+    let pos_all = nedo_metal.npy_npz.npy_to_f32(pos_npy)?
+    let steps_all = nedo_metal.npy_npz.npy_to_i32(steps_npy)?
+    if num_saved == 0u64 {
+        fail RenderError.InvalidInput { message: "empty trajectory" }
+    }
+
+    let parent = std.path.parent(output_path) ?? ""
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+
+    let body_count = scene.num_body_verts
+    let total_verts = body_count + scene.num_verts
+    let total_faces = scene.num_body_faces + scene.num_faces
+
+    let faces = Vec.with_capacity<i32>(total_faces * 3u64)
+    let face_r = Vec.with_capacity<f32>(total_faces)
+    let face_g = Vec.with_capacity<f32>(total_faces)
+    let face_b = Vec.with_capacity<f32>(total_faces)
+    for fi in 0u64..scene.num_body_faces {
+        faces.push(scene.body_faces[3u64 * fi])
+        faces.push(scene.body_faces[3u64 * fi + 1u64])
+        faces.push(scene.body_faces[3u64 * fi + 2u64])
+        face_r.push(215.0f32); face_g.push(208.0f32); face_b.push(190.0f32)
+    }
+    let bc_i32 = body_count.to_i32()
+    for fi in 0u64..scene.num_faces {
+        let a = scene.faces[3u64 * fi]
+        faces.push(a + bc_i32)
+        faces.push(scene.faces[3u64 * fi + 1u64] + bc_i32)
+        faces.push(scene.faces[3u64 * fi + 2u64] + bc_i32)
+        let comp = scene.components[a.to_u64()]
+        if comp == 0i32 {
+            face_r.push(235.0f32); face_g.push(165.0f32); face_b.push(65.0f32)
+        } else {
+            face_r.push(37.0f32); face_g.push(161.0f32); face_b.push(157.0f32)
+        }
+    }
+
+    let cw: u64 = 1280u64
+    let ch: u64 = 720u64
+    let child = spawn_ffmpeg_writer(output_path, cw, ch, 30u64)?
+    let canvas = Vec.filled<u8>(cw * ch * 3u64, 0u8)
+
+    // Render steps[:-1] (or 1 frame if only 1 saved state) matching Python `render.py`.
+    let render_count = if num_saved > 1u64 { num_saved - 1u64 } else { 1u64 }
+    let cloth_stride = scene.num_verts * 3u64
+
+    for k in 0u64..render_count {
+        let step = steps_all[k].to_u64()
+        let body = scene.body_at(step)
+        let cloth_off = k * cloth_stride
+
+        let verts = Vec.with_capacity<f32>(total_verts * 3u64)
+        for v in body { verts.push(v) }
+        for j in 0u64..cloth_stride { verts.push(pos_all[cloth_off + j]) }
+
+        // Body AABB center for left panel
+        let blo = nedo_metal.math_util.v3_at(body.view_of(), 0u64)
+        let bhi = blo
+        for v in 1u64..body_count {
+            let p = nedo_metal.math_util.v3_at(body.view_of(), v)
+            blo = nedo_metal.math_util.v3_min(blo, p)
+            bhi = nedo_metal.math_util.v3_max(bhi, p)
+        }
+        let left_center = nedo_metal.math_util.v3_scale(nedo_metal.math_util.v3_add(blo, bhi), 0.5f32)
+
+        // Median cloth position for right detail panel
+        let xs = Vec.with_capacity<f32>(scene.num_verts)
+        let ys = Vec.with_capacity<f32>(scene.num_verts)
+        let zs = Vec.with_capacity<f32>(scene.num_verts)
+        for v in 0u64..scene.num_verts {
+            xs.push(pos_all[cloth_off + 3u64 * v])
+            ys.push(pos_all[cloth_off + 3u64 * v + 1u64])
+            zs.push(pos_all[cloth_off + 3u64 * v + 2u64])
+        }
+        let right_center = nedo_metal.math_util.v3(median_f32(move xs), median_f32(move ys), median_f32(move zs))
+
+        let left_panel = render_panel(
+            verts.view_of(),
+            total_verts,
+            faces.view_of(),
+            total_faces,
+            face_r.view_of(),
+            face_g.view_of(),
+            face_b.view_of(),
+            left_center,
+            nedo_metal.math_util.v3(0.44f32, 0.12f32, 1.0f32),
+            276.0f32,
+            666u64,
+            560u64,
+        )
+        let right_panel = render_panel(
+            verts.view_of(),
+            total_verts,
+            faces.view_of(),
+            total_faces,
+            face_r.view_of(),
+            face_g.view_of(),
+            face_b.view_of(),
+            right_center,
+            nedo_metal.math_util.v3(-0.60f32, 0.09f32, 1.0f32),
+            438.0f32,
+            526u64,
+            560u64,
+        )
+
+        for pi in 0u64..(cw * ch) {
+            canvas[pi * 3u64] = 248u8
+            canvas[pi * 3u64 + 1u64] = 248u8
+            canvas[pi * 3u64 + 2u64] = 244u8
+        }
+        blit_panel(mut canvas, cw, left_panel.view_of(), 666u64, 560u64, 30u64, 81u64)
+        blit_panel(mut canvas, cw, right_panel.view_of(), 526u64, 560u64, 724u64, 81u64)
+
+        child.write_all(canvas.view_of()) catch {
+            e => {
+                child.abort()
+                fail e
+            }
+        }
+    }
+    let exit = child.close_exit()?
+    match exit {
+        std.sys.Exit.Code(0u8) => ()
+        _ => fail RenderError.FfmpegFailed { message: "ffmpeg exited with non-zero status" }
+    }
+}

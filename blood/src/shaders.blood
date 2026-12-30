@@ -1,0 +1,13 @@
+namespace nedo_metal.shaders
+
+pub fn load_shader_source(filename: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p1 = std.path.join("shaders", filename)
+    if std.sys.Fs.exists(p1) ?? false {
+        return std.sys.Fs.read(p1)?
+    }
+    let p2 = std.path.join("blood/shaders", filename)
+    if std.sys.Fs.exists(p2) ?? false {
+        return std.sys.Fs.read(p2)?
+    }
+    std.sys.Fs.read(p1)?
+}

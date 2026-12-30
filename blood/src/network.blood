@@ -1,0 +1,1195 @@
+namespace nedo_metal.network
+
+// Fixed 96-channel, single-block NeDO graph optimizer on Metal (via typed `Gpu` service).
+// Two precision modes matching the Python/MLX reference:
+// 1. `Fp32Network`: FP32 throughout with pinned-vertex masking (hanging cloth).
+// 2. `GarmentNetwork`: FP16 hidden layers & direction head with FP32-accumulated tiled
+//    simdgroup_matrix GEMM, MLX-exact LayerNorm/8-part neighbor reduction/2-pass pooling,
+//    and FP32 physical state & scale controller (two-layers garment).
+
+pub const INIT_LOG_SCALE: f32 = -9.210340371976182f32 // ln(1e-4)
+pub const LAYERNORM_EPS: f32 = 1.0e-5f32
+
+priv fn div_ceil_u32(a: u32, b: u32) -> u32 {
+    (a + b - 1u32) / b
+}
+
+// ============================================================================
+// 1. FP32 Hanging-Cloth Network
+// ============================================================================
+
+pub linear struct Fp32Network {
+    pub num_verts: u64
+    pub denom_count: f32
+    lib: nedo_metal.gpu.GpuLib
+    p_rms_peak_blocks: nedo_metal.gpu.GpuPipe
+    p_rms_peak_finish: nedo_metal.gpu.GpuPipe
+    p_rms_sq_blocks: nedo_metal.gpu.GpuPipe
+    p_rms_finish: nedo_metal.gpu.GpuPipe
+    p_make_features: nedo_metal.gpu.GpuPipe
+    p_linear: nedo_metal.gpu.GpuPipe
+    p_layernorm: nedo_metal.gpu.GpuPipe
+    p_neighbor_mean: nedo_metal.gpu.GpuPipe
+    p_pool: nedo_metal.gpu.GpuPipe
+    p_scale_head: nedo_metal.gpu.GpuPipe
+    p_apply_scale: nedo_metal.gpu.GpuPipe
+    pub p_hanging_apply: nedo_metal.gpu.GpuPipe
+
+    // Weights (24 FP32 tensors)
+    w_in0: nedo_metal.gpu.GpuBuf
+    b_in0: nedo_metal.gpu.GpuBuf
+    w_in2: nedo_metal.gpu.GpuBuf
+    b_in2: nedo_metal.gpu.GpuBuf
+    w_n1: nedo_metal.gpu.GpuBuf
+    b_n1: nedo_metal.gpu.GpuBuf
+    w_proj: nedo_metal.gpu.GpuBuf
+    b_proj: nedo_metal.gpu.GpuBuf
+    w_n2: nedo_metal.gpu.GpuBuf
+    b_n2: nedo_metal.gpu.GpuBuf
+    w_mlp0: nedo_metal.gpu.GpuBuf
+    b_mlp0: nedo_metal.gpu.GpuBuf
+    w_mlp2: nedo_metal.gpu.GpuBuf
+    b_mlp2: nedo_metal.gpu.GpuBuf
+    w_on: nedo_metal.gpu.GpuBuf
+    b_on: nedo_metal.gpu.GpuBuf
+    w_d0: nedo_metal.gpu.GpuBuf
+    b_d0: nedo_metal.gpu.GpuBuf
+    w_d2: nedo_metal.gpu.GpuBuf
+    b_d2: nedo_metal.gpu.GpuBuf
+    w_s0: nedo_metal.gpu.GpuBuf
+    b_s0: nedo_metal.gpu.GpuBuf
+    w_s2: nedo_metal.gpu.GpuBuf
+    b_s2: nedo_metal.gpu.GpuBuf
+
+    // Persistent scratch buffers
+    pub buf_raw: nedo_metal.gpu.GpuBuf
+    buf_blocks: nedo_metal.gpu.GpuBuf
+    buf_scalars: nedo_metal.gpu.GpuBuf
+    buf_feat: nedo_metal.gpu.GpuBuf
+    buf_h0: nedo_metal.gpu.GpuBuf
+    buf_h1: nedo_metal.gpu.GpuBuf
+    buf_norm: nedo_metal.gpu.GpuBuf
+    buf_nb: nedo_metal.gpu.GpuBuf
+    buf_mlp: nedo_metal.gpu.GpuBuf
+    buf_dir: nedo_metal.gpu.GpuBuf
+    buf_pooled: nedo_metal.gpu.GpuBuf
+    pub buf_update: nedo_metal.gpu.GpuBuf
+}
+
+pub fn Fp32Network.create(
+    shader_src: [u8],
+    weights: nedo_metal.safetensors.CheckpointWeights,
+    num_verts: u64,
+    num_unpinned: u64,
+) -> Fp32Network needs { nedo_metal.gpu.Gpu } fails { nedo_metal.gpu.GpuError } {
+    let lib = nedo_metal.gpu.Gpu.compile_library(shader_src, true)?
+    let p_rms_peak_blocks = nedo_metal.gpu.Gpu.create_pipeline(lib, "nedo_fp32_rms_peak_blocks") catch { e => { nedo_metal.gpu.Gpu.destroy_library(move lib); fail e } }
+    let p_rms_peak_finish = nedo_metal.gpu.Gpu.create_pipeline(lib, "nedo_fp32_rms_peak_finish") catch { e => { nedo_metal.gpu.Gpu.destroy_pipeline(move p_rms_peak_blocks); nedo_metal.gpu.Gpu.destroy_library(move lib); fail e } }
+    let p_rms_sq_blocks = nedo_metal.gpu.Gpu.create_pipeline(lib, "nedo_fp32_rms_sq_blocks") catch { e => { nedo_metal.gpu.Gpu.destroy_pipeline(move p_rms_peak_finish); nedo_metal.gpu.Gpu.destroy_pipeline(move p_rms_peak_blocks); nedo_metal.gpu.Gpu.destroy_library(move lib); fail e } }
+    let p_rms_finish = nedo_metal.gpu.Gpu.create_pipeline(lib, "nedo_fp32_rms_finish") catch { e => { nedo_metal.gpu.Gpu.destroy_pipeline(move p_rms_sq_blocks); nedo_metal.gpu.Gpu.destroy_pipeline(move p_rms_peak_finish); nedo_metal.gpu.Gpu.destroy_pipeline(move p_rms_peak_blocks); nedo_metal.gpu.Gpu.destroy_library(move lib); fail e } }
+
+    // For clean error unwinding across remaining allocations, use errdefer on each linear handle.
+    errdefer nedo_metal.gpu.Gpu.destroy_library(move lib)
+    errdefer nedo_metal.gpu.Gpu.destroy_pipeline(move p_rms_peak_blocks)
+    errdefer nedo_metal.gpu.Gpu.destroy_pipeline(move p_rms_peak_finish)
+    errdefer nedo_metal.gpu.Gpu.destroy_pipeline(move p_rms_sq_blocks)
+    errdefer nedo_metal.gpu.Gpu.destroy_pipeline(move p_rms_finish)
+
+    let p_make_features = nedo_metal.gpu.Gpu.create_pipeline(lib, "nedo_fp32_make_features")?
+    errdefer nedo_metal.gpu.Gpu.destroy_pipeline(move p_make_features)
+    let p_linear = nedo_metal.gpu.Gpu.create_pipeline(lib, "nedo_fp32_linear")?
+    errdefer nedo_metal.gpu.Gpu.destroy_pipeline(move p_linear)
+    let p_layernorm = nedo_metal.gpu.Gpu.create_pipeline(lib, "nedo_fp32_layernorm96")?
+    errdefer nedo_metal.gpu.Gpu.destroy_pipeline(move p_layernorm)
+    let p_neighbor_mean = nedo_metal.gpu.Gpu.create_pipeline(lib, "nedo_fp32_neighbor_mean96")?
+    errdefer nedo_metal.gpu.Gpu.destroy_pipeline(move p_neighbor_mean)
+    let p_pool = nedo_metal.gpu.Gpu.create_pipeline(lib, "nedo_fp32_pool96")?
+    errdefer nedo_metal.gpu.Gpu.destroy_pipeline(move p_pool)
+    let p_scale_head = nedo_metal.gpu.Gpu.create_pipeline(lib, "nedo_fp32_scale_head")?
+    errdefer nedo_metal.gpu.Gpu.destroy_pipeline(move p_scale_head)
+    let p_apply_scale = nedo_metal.gpu.Gpu.create_pipeline(lib, "nedo_fp32_apply_scale")?
+    errdefer nedo_metal.gpu.Gpu.destroy_pipeline(move p_apply_scale)
+    let p_hanging_apply = nedo_metal.gpu.Gpu.create_pipeline(lib, "nedo_fp32_hanging_apply_update")?
+    errdefer nedo_metal.gpu.Gpu.destroy_pipeline(move p_hanging_apply)
+
+    let w_in0 = nedo_metal.gpu.create_buffer_f32(weights.input_enc_0_w.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move w_in0)
+    let b_in0 = nedo_metal.gpu.create_buffer_f32(weights.input_enc_0_b.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move b_in0)
+    let w_in2 = nedo_metal.gpu.create_buffer_f32(weights.input_enc_2_w.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move w_in2)
+    let b_in2 = nedo_metal.gpu.create_buffer_f32(weights.input_enc_2_b.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move b_in2)
+    let w_n1 = nedo_metal.gpu.create_buffer_f32(weights.norm1_w.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move w_n1)
+    let b_n1 = nedo_metal.gpu.create_buffer_f32(weights.norm1_b.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move b_n1)
+    let w_proj = nedo_metal.gpu.create_buffer_f32(weights.proj_w.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move w_proj)
+    let b_proj = nedo_metal.gpu.create_buffer_f32(weights.proj_b.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move b_proj)
+    let w_n2 = nedo_metal.gpu.create_buffer_f32(weights.norm2_w.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move w_n2)
+    let b_n2 = nedo_metal.gpu.create_buffer_f32(weights.norm2_b.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move b_n2)
+    let w_mlp0 = nedo_metal.gpu.create_buffer_f32(weights.mlp_0_w.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move w_mlp0)
+    let b_mlp0 = nedo_metal.gpu.create_buffer_f32(weights.mlp_0_b.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move b_mlp0)
+    let w_mlp2 = nedo_metal.gpu.create_buffer_f32(weights.mlp_2_w.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move w_mlp2)
+    let b_mlp2 = nedo_metal.gpu.create_buffer_f32(weights.mlp_2_b.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move b_mlp2)
+    let w_on = nedo_metal.gpu.create_buffer_f32(weights.out_norm_w.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move w_on)
+    let b_on = nedo_metal.gpu.create_buffer_f32(weights.out_norm_b.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move b_on)
+    let w_d0 = nedo_metal.gpu.create_buffer_f32(weights.dir_0_w.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move w_d0)
+    let b_d0 = nedo_metal.gpu.create_buffer_f32(weights.dir_0_b.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move b_d0)
+    let w_d2 = nedo_metal.gpu.create_buffer_f32(weights.dir_2_w.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move w_d2)
+    let b_d2 = nedo_metal.gpu.create_buffer_f32(weights.dir_2_b.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move b_d2)
+    let w_s0 = nedo_metal.gpu.create_buffer_f32(weights.scale_0_w.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move w_s0)
+    let b_s0 = nedo_metal.gpu.create_buffer_f32(weights.scale_0_b.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move b_s0)
+    let w_s2 = nedo_metal.gpu.create_buffer_f32(weights.scale_2_w.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move w_s2)
+    let b_s2 = nedo_metal.gpu.create_buffer_f32(weights.scale_2_b.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move b_s2)
+
+    let num_blocks = div_ceil_u32((num_verts * 3u64).to_u32(), 256u32).to_u64()
+    let buf_raw = nedo_metal.gpu.Gpu.create_buffer(num_verts * 3u64 * 4u64)?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move buf_raw)
+    let buf_blocks = nedo_metal.gpu.Gpu.create_buffer(num_blocks * 4u64)?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move buf_blocks)
+    let buf_scalars = nedo_metal.gpu.Gpu.create_buffer(16u64)?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move buf_scalars)
+    let buf_feat = nedo_metal.gpu.Gpu.create_buffer(num_verts * 9u64 * 4u64)?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move buf_feat)
+    let buf_h0 = nedo_metal.gpu.Gpu.create_buffer(num_verts * 96u64 * 4u64)?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move buf_h0)
+    let buf_h1 = nedo_metal.gpu.Gpu.create_buffer(num_verts * 96u64 * 4u64)?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move buf_h1)
+    let buf_norm = nedo_metal.gpu.Gpu.create_buffer(num_verts * 96u64 * 4u64)?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move buf_norm)
+    let buf_nb = nedo_metal.gpu.Gpu.create_buffer(num_verts * 96u64 * 4u64)?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move buf_nb)
+    let buf_mlp = nedo_metal.gpu.Gpu.create_buffer(num_verts * 384u64 * 4u64)?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move buf_mlp)
+    let buf_dir = nedo_metal.gpu.Gpu.create_buffer(num_verts * 3u64 * 4u64)?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move buf_dir)
+    let buf_pooled = nedo_metal.gpu.Gpu.create_buffer(96u64 * 4u64)?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move buf_pooled)
+    let buf_update = nedo_metal.gpu.Gpu.create_buffer(num_verts * 3u64 * 4u64)?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move buf_update)
+
+    let denom_count: f32 = if num_unpinned == 0u64 { 1.0f32 } else { (num_unpinned * 3u64).to_f32() }
+
+    Fp32Network {
+        num_verts,
+        denom_count,
+        lib,
+        p_rms_peak_blocks,
+        p_rms_peak_finish,
+        p_rms_sq_blocks,
+        p_rms_finish,
+        p_make_features,
+        p_linear,
+        p_layernorm,
+        p_neighbor_mean,
+        p_pool,
+        p_scale_head,
+        p_apply_scale,
+        p_hanging_apply,
+        w_in0,
+        b_in0,
+        w_in2,
+        b_in2,
+        w_n1,
+        b_n1,
+        w_proj,
+        b_proj,
+        w_n2,
+        b_n2,
+        w_mlp0,
+        b_mlp0,
+        w_mlp2,
+        b_mlp2,
+        w_on,
+        b_on,
+        w_d0,
+        b_d0,
+        w_d2,
+        b_d2,
+        w_s0,
+        b_s0,
+        w_s2,
+        b_s2,
+        buf_raw,
+        buf_blocks,
+        buf_scalars,
+        buf_feat,
+        buf_h0,
+        buf_h1,
+        buf_norm,
+        buf_nb,
+        buf_mlp,
+        buf_dir,
+        buf_pooled,
+        buf_update,
+    }
+}
+
+pub fn Fp32Network.destroy(move net: Fp32Network) needs { nedo_metal.gpu.Gpu } {
+    let Fp32Network {
+        num_verts: _,
+        denom_count: _,
+        lib,
+        p_rms_peak_blocks,
+        p_rms_peak_finish,
+        p_rms_sq_blocks,
+        p_rms_finish,
+        p_make_features,
+        p_linear,
+        p_layernorm,
+        p_neighbor_mean,
+        p_pool,
+        p_scale_head,
+        p_apply_scale,
+        p_hanging_apply,
+        w_in0,
+        b_in0,
+        w_in2,
+        b_in2,
+        w_n1,
+        b_n1,
+        w_proj,
+        b_proj,
+        w_n2,
+        b_n2,
+        w_mlp0,
+        b_mlp0,
+        w_mlp2,
+        b_mlp2,
+        w_on,
+        b_on,
+        w_d0,
+        b_d0,
+        w_d2,
+        b_d2,
+        w_s0,
+        b_s0,
+        w_s2,
+        b_s2,
+        buf_raw,
+        buf_blocks,
+        buf_scalars,
+        buf_feat,
+        buf_h0,
+        buf_h1,
+        buf_norm,
+        buf_nb,
+        buf_mlp,
+        buf_dir,
+        buf_pooled,
+        buf_update,
+    } = move net
+
+    nedo_metal.gpu.Gpu.destroy_buffer(move buf_update)
+    nedo_metal.gpu.Gpu.destroy_buffer(move buf_pooled)
+    nedo_metal.gpu.Gpu.destroy_buffer(move buf_dir)
+    nedo_metal.gpu.Gpu.destroy_buffer(move buf_mlp)
+    nedo_metal.gpu.Gpu.destroy_buffer(move buf_nb)
+    nedo_metal.gpu.Gpu.destroy_buffer(move buf_norm)
+    nedo_metal.gpu.Gpu.destroy_buffer(move buf_h1)
+    nedo_metal.gpu.Gpu.destroy_buffer(move buf_h0)
+    nedo_metal.gpu.Gpu.destroy_buffer(move buf_feat)
+    nedo_metal.gpu.Gpu.destroy_buffer(move buf_scalars)
+    nedo_metal.gpu.Gpu.destroy_buffer(move buf_blocks)
+    nedo_metal.gpu.Gpu.destroy_buffer(move buf_raw)
+
+    nedo_metal.gpu.Gpu.destroy_buffer(move b_s2)
+    nedo_metal.gpu.Gpu.destroy_buffer(move w_s2)
+    nedo_metal.gpu.Gpu.destroy_buffer(move b_s0)
+    nedo_metal.gpu.Gpu.destroy_buffer(move w_s0)
+    nedo_metal.gpu.Gpu.destroy_buffer(move b_d2)
+    nedo_metal.gpu.Gpu.destroy_buffer(move w_d2)
+    nedo_metal.gpu.Gpu.destroy_buffer(move b_d0)
+    nedo_metal.gpu.Gpu.destroy_buffer(move w_d0)
+    nedo_metal.gpu.Gpu.destroy_buffer(move b_on)
+    nedo_metal.gpu.Gpu.destroy_buffer(move w_on)
+    nedo_metal.gpu.Gpu.destroy_buffer(move b_mlp2)
+    nedo_metal.gpu.Gpu.destroy_buffer(move w_mlp2)
+    nedo_metal.gpu.Gpu.destroy_buffer(move b_mlp0)
+    nedo_metal.gpu.Gpu.destroy_buffer(move w_mlp0)
+    nedo_metal.gpu.Gpu.destroy_buffer(move b_n2)
+    nedo_metal.gpu.Gpu.destroy_buffer(move w_n2)
+    nedo_metal.gpu.Gpu.destroy_buffer(move b_proj)
+    nedo_metal.gpu.Gpu.destroy_buffer(move w_proj)
+    nedo_metal.gpu.Gpu.destroy_buffer(move b_n1)
+    nedo_metal.gpu.Gpu.destroy_buffer(move w_n1)
+    nedo_metal.gpu.Gpu.destroy_buffer(move b_in2)
+    nedo_metal.gpu.Gpu.destroy_buffer(move w_in2)
+    nedo_metal.gpu.Gpu.destroy_buffer(move b_in0)
+    nedo_metal.gpu.Gpu.destroy_buffer(move w_in0)
+
+    nedo_metal.gpu.Gpu.destroy_pipeline(move p_hanging_apply)
+    nedo_metal.gpu.Gpu.destroy_pipeline(move p_apply_scale)
+    nedo_metal.gpu.Gpu.destroy_pipeline(move p_scale_head)
+    nedo_metal.gpu.Gpu.destroy_pipeline(move p_pool)
+    nedo_metal.gpu.Gpu.destroy_pipeline(move p_neighbor_mean)
+    nedo_metal.gpu.Gpu.destroy_pipeline(move p_layernorm)
+    nedo_metal.gpu.Gpu.destroy_pipeline(move p_linear)
+    nedo_metal.gpu.Gpu.destroy_pipeline(move p_make_features)
+    nedo_metal.gpu.Gpu.destroy_pipeline(move p_rms_finish)
+    nedo_metal.gpu.Gpu.destroy_pipeline(move p_rms_sq_blocks)
+    nedo_metal.gpu.Gpu.destroy_pipeline(move p_rms_peak_finish)
+    nedo_metal.gpu.Gpu.destroy_pipeline(move p_rms_peak_blocks)
+    nedo_metal.gpu.Gpu.destroy_library(move lib)
+}
+
+priv fn push_fp32_linear(
+    mut cmds: Vec<nedo_metal.gpu_ffi.DispatchCmd>,
+    pipe: nedo_metal.gpu.GpuPipe,
+    x: nedo_metal.gpu.GpuBuf,
+    w: nedo_metal.gpu.GpuBuf,
+    b: nedo_metal.gpu.GpuBuf,
+    skip: nedo_metal.gpu.GpuBuf,
+    y: nedo_metal.gpu.GpuBuf,
+    n_rows: u32,
+    in_dim: u32,
+    out_dim: u32,
+    act_mode: u32,
+    add_skip: u32,
+) {
+    let tg_x: u32 = if out_dim >= 32u32 { 32u32 } else { out_dim }
+    let tg_y: u32 = 128u32 / tg_x
+    let dc = nedo_metal.gpu.cmd_compute_2d(
+        pipe,
+        out_dim,
+        n_rows,
+        tg_x,
+        if tg_y == 0u32 { 1u32 } else { tg_y },
+        false,
+        [x.raw_handle(), w.raw_handle(), b.raw_handle(), skip.raw_handle(), y.raw_handle()],
+    )
+    nedo_metal.gpu.cmd_push_u32(mut dc, n_rows)
+    nedo_metal.gpu.cmd_push_u32(mut dc, in_dim)
+    nedo_metal.gpu.cmd_push_u32(mut dc, out_dim)
+    nedo_metal.gpu.cmd_push_u32(mut dc, act_mode)
+    nedo_metal.gpu.cmd_push_u32(mut dc, add_skip)
+    cmds.push(dc)
+}
+
+// Appends all 17 compute dispatches for one FP32 NeDO forward pass into `cmds`.
+pub fn Fp32Network.encode_forward(
+    net: Fp32Network,
+    grad: nedo_metal.gpu.GpuBuf,
+    prev_grad: nedo_metal.gpu.GpuBuf,
+    prev_update: nedo_metal.gpu.GpuBuf,
+    log_scale: nedo_metal.gpu.GpuBuf,
+    pinned: nedo_metal.gpu.GpuBuf,
+    indices: nedo_metal.gpu.GpuBuf,
+    degree: nedo_metal.gpu.GpuBuf,
+    max_deg: u32,
+    mut cmds: Vec<nedo_metal.gpu_ffi.DispatchCmd>,
+) {
+    let nv = net.num_verts.to_u32()
+    let num_blocks = div_ceil_u32(nv * 3u32, 256u32)
+
+    // 1-4: RMS reduction
+    let c1 = nedo_metal.gpu.cmd_compute_2d(
+        net.p_rms_peak_blocks,
+        num_blocks,
+        1u32,
+        256u32,
+        1u32,
+        true,
+        [grad.raw_handle(), pinned.raw_handle(), net.buf_raw.raw_handle(), net.buf_blocks.raw_handle()],
+    )
+    nedo_metal.gpu.cmd_push_u32(mut c1, nv)
+    nedo_metal.gpu.cmd_push_u32(mut c1, num_blocks)
+    nedo_metal.gpu.cmd_push_f32(mut c1, net.denom_count)
+    cmds.push(c1)
+
+    let c2 = nedo_metal.gpu.cmd_compute_2d(
+        net.p_rms_peak_finish,
+        1u32,
+        1u32,
+        256u32,
+        1u32,
+        true,
+        [net.buf_blocks.raw_handle(), net.buf_scalars.raw_handle()],
+    )
+    nedo_metal.gpu.cmd_push_u32(mut c2, nv)
+    nedo_metal.gpu.cmd_push_u32(mut c2, num_blocks)
+    nedo_metal.gpu.cmd_push_f32(mut c2, net.denom_count)
+    cmds.push(c2)
+
+    let c3 = nedo_metal.gpu.cmd_compute_2d(
+        net.p_rms_sq_blocks,
+        num_blocks,
+        1u32,
+        256u32,
+        1u32,
+        true,
+        [net.buf_raw.raw_handle(), net.buf_scalars.raw_handle(), net.buf_blocks.raw_handle()],
+    )
+    nedo_metal.gpu.cmd_push_u32(mut c3, nv)
+    nedo_metal.gpu.cmd_push_u32(mut c3, num_blocks)
+    nedo_metal.gpu.cmd_push_f32(mut c3, net.denom_count)
+    cmds.push(c3)
+
+    let c4 = nedo_metal.gpu.cmd_compute_2d(
+        net.p_rms_finish,
+        1u32,
+        1u32,
+        256u32,
+        1u32,
+        true,
+        [net.buf_blocks.raw_handle(), net.buf_scalars.raw_handle()],
+    )
+    nedo_metal.gpu.cmd_push_u32(mut c4, nv)
+    nedo_metal.gpu.cmd_push_u32(mut c4, num_blocks)
+    nedo_metal.gpu.cmd_push_f32(mut c4, net.denom_count)
+    cmds.push(c4)
+
+    // 5: features [N, 9]
+    let c5 = nedo_metal.gpu.cmd_compute(
+        net.p_make_features,
+        nv,
+        128u32,
+        [
+            net.buf_raw.raw_handle(),
+            prev_grad.raw_handle(),
+            prev_update.raw_handle(),
+            log_scale.raw_handle(),
+            pinned.raw_handle(),
+            net.buf_scalars.raw_handle(),
+            net.buf_feat.raw_handle(),
+        ],
+    )
+    nedo_metal.gpu.cmd_push_u32(mut c5, nv)
+    cmds.push(c5)
+
+    // 6-7: input_encoder (9 -> 96 SiLU -> 96)
+    push_fp32_linear(mut cmds, net.p_linear, net.buf_feat, net.w_in0, net.b_in0, net.buf_h0, net.buf_h0, nv, 9u32, 96u32, 1u32, 0u32)
+    push_fp32_linear(mut cmds, net.p_linear, net.buf_h0, net.w_in2, net.b_in2, net.buf_h1, net.buf_h1, nv, 96u32, 96u32, 0u32, 0u32)
+
+    // 8: norm1 -> buf_norm
+    let c8 = nedo_metal.gpu.cmd_compute(
+        net.p_layernorm,
+        nv * 32u32,
+        256u32,
+        [net.buf_h1.raw_handle(), net.w_n1.raw_handle(), net.b_n1.raw_handle(), net.buf_norm.raw_handle()],
+    )
+    nedo_metal.gpu.cmd_push_u32(mut c8, nv)
+    nedo_metal.gpu.cmd_push_f32(mut c8, LAYERNORM_EPS)
+    cmds.push(c8)
+
+    // 9: neighbor mean -> buf_nb
+    let c9 = nedo_metal.gpu.cmd_compute(
+        net.p_neighbor_mean,
+        nv * 96u32,
+        128u32,
+        [net.buf_norm.raw_handle(), indices.raw_handle(), degree.raw_handle(), net.buf_nb.raw_handle()],
+    )
+    nedo_metal.gpu.cmd_push_u32(mut c9, nv)
+    nedo_metal.gpu.cmd_push_u32(mut c9, max_deg)
+    cmds.push(c9)
+
+    // 10: projection(buf_nb) + buf_h1 -> buf_h0
+    push_fp32_linear(mut cmds, net.p_linear, net.buf_nb, net.w_proj, net.b_proj, net.buf_h1, net.buf_h0, nv, 96u32, 96u32, 0u32, 1u32)
+
+    // 11: norm2(buf_h0) -> buf_norm
+    let c11 = nedo_metal.gpu.cmd_compute(
+        net.p_layernorm,
+        nv * 32u32,
+        256u32,
+        [net.buf_h0.raw_handle(), net.w_n2.raw_handle(), net.b_n2.raw_handle(), net.buf_norm.raw_handle()],
+    )
+    nedo_metal.gpu.cmd_push_u32(mut c11, nv)
+    nedo_metal.gpu.cmd_push_f32(mut c11, LAYERNORM_EPS)
+    cmds.push(c11)
+
+    // 12-13: mlp (96 -> 384 GELU -> 96 + skip buf_h0 -> buf_h1)
+    push_fp32_linear(mut cmds, net.p_linear, net.buf_norm, net.w_mlp0, net.b_mlp0, net.buf_mlp, net.buf_mlp, nv, 96u32, 384u32, 2u32, 0u32)
+    push_fp32_linear(mut cmds, net.p_linear, net.buf_mlp, net.w_mlp2, net.b_mlp2, net.buf_h0, net.buf_h1, nv, 384u32, 96u32, 0u32, 1u32)
+
+    // 14: output_norm(buf_h1) -> buf_norm
+    let c14 = nedo_metal.gpu.cmd_compute(
+        net.p_layernorm,
+        nv * 32u32,
+        256u32,
+        [net.buf_h1.raw_handle(), net.w_on.raw_handle(), net.b_on.raw_handle(), net.buf_norm.raw_handle()],
+    )
+    nedo_metal.gpu.cmd_push_u32(mut c14, nv)
+    nedo_metal.gpu.cmd_push_f32(mut c14, LAYERNORM_EPS)
+    cmds.push(c14)
+
+    // 15-16: direction_head (96 -> 96 SiLU -> 3 tanh)
+    push_fp32_linear(mut cmds, net.p_linear, net.buf_norm, net.w_d0, net.b_d0, net.buf_h0, net.buf_h0, nv, 96u32, 96u32, 1u32, 0u32)
+    push_fp32_linear(mut cmds, net.p_linear, net.buf_h0, net.w_d2, net.b_d2, net.buf_dir, net.buf_dir, nv, 96u32, 3u32, 3u32, 0u32)
+
+    // 17-19: pool -> scale_head -> apply_scale
+    let c17 = nedo_metal.gpu.cmd_compute(
+        net.p_pool,
+        96u32,
+        96u32,
+        [net.buf_norm.raw_handle(), net.buf_pooled.raw_handle()],
+    )
+    nedo_metal.gpu.cmd_push_u32(mut c17, nv)
+    cmds.push(c17)
+
+    let c18 = nedo_metal.gpu.cmd_compute_2d(
+        net.p_scale_head,
+        1u32,
+        1u32,
+        96u32,
+        1u32,
+        true,
+        [
+            net.buf_pooled.raw_handle(),
+            net.w_s0.raw_handle(),
+            net.b_s0.raw_handle(),
+            net.w_s2.raw_handle(),
+            net.b_s2.raw_handle(),
+            log_scale.raw_handle(),
+        ],
+    )
+    cmds.push(c18)
+
+    let c19 = nedo_metal.gpu.cmd_compute(
+        net.p_apply_scale,
+        nv * 3u32,
+        128u32,
+        [net.buf_dir.raw_handle(), log_scale.raw_handle(), net.buf_update.raw_handle()],
+    )
+    nedo_metal.gpu.cmd_push_u32(mut c19, nv)
+    cmds.push(c19)
+}
+
+// ============================================================================
+// 2. Two-Layers Garment FP16/FP32-acc Network
+// ============================================================================
+
+pub linear struct GarmentNetwork {
+    pub num_verts: u64
+    lib: nedo_metal.gpu.GpuLib
+    p_rms_peak_blocks: nedo_metal.gpu.GpuPipe
+    p_rms_peak_finish: nedo_metal.gpu.GpuPipe
+    p_rms_sq_blocks: nedo_metal.gpu.GpuPipe
+    p_rms_finish: nedo_metal.gpu.GpuPipe
+    p_make_feat: nedo_metal.gpu.GpuPipe
+    p_gemm: nedo_metal.gpu.GpuPipe
+    p_norm: nedo_metal.gpu.GpuPipe
+    p_neighbor_mean: nedo_metal.gpu.GpuPipe
+    p_pool_rows: nedo_metal.gpu.GpuPipe
+    p_pool_blocks: nedo_metal.gpu.GpuPipe
+    p_pool_finish: nedo_metal.gpu.GpuPipe
+    p_pool_small: nedo_metal.gpu.GpuPipe
+    p_scale_head: nedo_metal.gpu.GpuPipe
+    p_apply_scale: nedo_metal.gpu.GpuPipe
+    pub p_vec_add: nedo_metal.gpu.GpuPipe
+    pub p_commit_iter: nedo_metal.gpu.GpuPipe
+
+    // Weights: 20 FP16 tensors + 4 FP32 scale_head tensors
+    w_in0: nedo_metal.gpu.GpuBuf
+    b_in0: nedo_metal.gpu.GpuBuf
+    w_in2: nedo_metal.gpu.GpuBuf
+    b_in2: nedo_metal.gpu.GpuBuf
+    w_n1: nedo_metal.gpu.GpuBuf
+    b_n1: nedo_metal.gpu.GpuBuf
+    w_proj: nedo_metal.gpu.GpuBuf
+    b_proj: nedo_metal.gpu.GpuBuf
+    w_n2: nedo_metal.gpu.GpuBuf
+    b_n2: nedo_metal.gpu.GpuBuf
+    w_mlp0: nedo_metal.gpu.GpuBuf
+    b_mlp0: nedo_metal.gpu.GpuBuf
+    w_mlp2: nedo_metal.gpu.GpuBuf
+    b_mlp2: nedo_metal.gpu.GpuBuf
+    w_on: nedo_metal.gpu.GpuBuf
+    b_on: nedo_metal.gpu.GpuBuf
+    w_d0: nedo_metal.gpu.GpuBuf
+    b_d0: nedo_metal.gpu.GpuBuf
+    w_d2: nedo_metal.gpu.GpuBuf
+    b_d2: nedo_metal.gpu.GpuBuf
+    w_s0: nedo_metal.gpu.GpuBuf
+    b_s0: nedo_metal.gpu.GpuBuf
+    w_s2: nedo_metal.gpu.GpuBuf
+    b_s2: nedo_metal.gpu.GpuBuf
+
+    // Persistent scratch buffers
+    pub buf_raw: nedo_metal.gpu.GpuBuf
+    buf_blocks: nedo_metal.gpu.GpuBuf
+    buf_scalars: nedo_metal.gpu.GpuBuf
+    buf_feat: nedo_metal.gpu.GpuBuf
+    buf_h0: nedo_metal.gpu.GpuBuf
+    buf_h1: nedo_metal.gpu.GpuBuf
+    buf_norm: nedo_metal.gpu.GpuBuf
+    buf_res: nedo_metal.gpu.GpuBuf
+    buf_nb: nedo_metal.gpu.GpuBuf
+    buf_mlp: nedo_metal.gpu.GpuBuf
+    buf_dir: nedo_metal.gpu.GpuBuf
+    buf_pool_partial: nedo_metal.gpu.GpuBuf
+    buf_pool_blocks: nedo_metal.gpu.GpuBuf
+    buf_pooled: nedo_metal.gpu.GpuBuf
+    pub buf_update: nedo_metal.gpu.GpuBuf
+}
+
+pub fn GarmentNetwork.create(
+    shader_src: [u8],
+    weights: nedo_metal.safetensors.CheckpointWeights,
+    num_verts: u64,
+) -> GarmentNetwork needs { nedo_metal.gpu.Gpu } fails { nedo_metal.gpu.GpuError } {
+    let lib = nedo_metal.gpu.Gpu.compile_library(shader_src, false)?
+    errdefer nedo_metal.gpu.Gpu.destroy_library(move lib)
+
+    let p_rms_peak_blocks = nedo_metal.gpu.Gpu.create_pipeline(lib, "nedo_garment_rms_peak_blocks")?
+    errdefer nedo_metal.gpu.Gpu.destroy_pipeline(move p_rms_peak_blocks)
+    let p_rms_peak_finish = nedo_metal.gpu.Gpu.create_pipeline(lib, "nedo_garment_rms_peak_finish")?
+    errdefer nedo_metal.gpu.Gpu.destroy_pipeline(move p_rms_peak_finish)
+    let p_rms_sq_blocks = nedo_metal.gpu.Gpu.create_pipeline(lib, "nedo_garment_rms_sq_blocks")?
+    errdefer nedo_metal.gpu.Gpu.destroy_pipeline(move p_rms_sq_blocks)
+    let p_rms_finish = nedo_metal.gpu.Gpu.create_pipeline(lib, "nedo_garment_rms_finish")?
+    errdefer nedo_metal.gpu.Gpu.destroy_pipeline(move p_rms_finish)
+    let p_make_feat = nedo_metal.gpu.Gpu.create_pipeline(lib, "nedo_garment_make_features_f16")?
+    errdefer nedo_metal.gpu.Gpu.destroy_pipeline(move p_make_feat)
+    let p_gemm = nedo_metal.gpu.Gpu.create_pipeline(lib, "nedo_garment_gemm_f16_acc32")?
+    errdefer nedo_metal.gpu.Gpu.destroy_pipeline(move p_gemm)
+    let p_norm = nedo_metal.gpu.Gpu.create_pipeline(lib, "nedo_garment_normalize")?
+    errdefer nedo_metal.gpu.Gpu.destroy_pipeline(move p_norm)
+    let p_neighbor_mean = nedo_metal.gpu.Gpu.create_pipeline(lib, "nedo_garment_neighbor_mean")?
+    errdefer nedo_metal.gpu.Gpu.destroy_pipeline(move p_neighbor_mean)
+    let p_pool_rows = nedo_metal.gpu.Gpu.create_pipeline(lib, "nedo_garment_pool_rows")?
+    errdefer nedo_metal.gpu.Gpu.destroy_pipeline(move p_pool_rows)
+    let p_pool_blocks = nedo_metal.gpu.Gpu.create_pipeline(lib, "nedo_garment_pool_blocks")?
+    errdefer nedo_metal.gpu.Gpu.destroy_pipeline(move p_pool_blocks)
+    let p_pool_finish = nedo_metal.gpu.Gpu.create_pipeline(lib, "nedo_garment_pool_finish")?
+    errdefer nedo_metal.gpu.Gpu.destroy_pipeline(move p_pool_finish)
+    let p_pool_small = nedo_metal.gpu.Gpu.create_pipeline(lib, "nedo_garment_pool_small")?
+    errdefer nedo_metal.gpu.Gpu.destroy_pipeline(move p_pool_small)
+    let p_scale_head = nedo_metal.gpu.Gpu.create_pipeline(lib, "nedo_garment_scale_head")?
+    errdefer nedo_metal.gpu.Gpu.destroy_pipeline(move p_scale_head)
+    let p_apply_scale = nedo_metal.gpu.Gpu.create_pipeline(lib, "nedo_garment_apply_scale")?
+    errdefer nedo_metal.gpu.Gpu.destroy_pipeline(move p_apply_scale)
+    let p_vec_add = nedo_metal.gpu.Gpu.create_pipeline(lib, "nedo_vec_add_f32")?
+    errdefer nedo_metal.gpu.Gpu.destroy_pipeline(move p_vec_add)
+    let p_commit_iter = nedo_metal.gpu.Gpu.create_pipeline(lib, "nedo_garment_commit_iter")?
+    errdefer nedo_metal.gpu.Gpu.destroy_pipeline(move p_commit_iter)
+
+    let w_in0 = nedo_metal.gpu.create_buffer_f16_from_f32(weights.input_enc_0_w.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move w_in0)
+    let b_in0 = nedo_metal.gpu.create_buffer_f16_from_f32(weights.input_enc_0_b.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move b_in0)
+    let w_in2 = nedo_metal.gpu.create_buffer_f16_from_f32(weights.input_enc_2_w.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move w_in2)
+    let b_in2 = nedo_metal.gpu.create_buffer_f16_from_f32(weights.input_enc_2_b.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move b_in2)
+    let w_n1 = nedo_metal.gpu.create_buffer_f16_from_f32(weights.norm1_w.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move w_n1)
+    let b_n1 = nedo_metal.gpu.create_buffer_f16_from_f32(weights.norm1_b.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move b_n1)
+    let w_proj = nedo_metal.gpu.create_buffer_f16_from_f32(weights.proj_w.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move w_proj)
+    let b_proj = nedo_metal.gpu.create_buffer_f16_from_f32(weights.proj_b.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move b_proj)
+    let w_n2 = nedo_metal.gpu.create_buffer_f16_from_f32(weights.norm2_w.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move w_n2)
+    let b_n2 = nedo_metal.gpu.create_buffer_f16_from_f32(weights.norm2_b.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move b_n2)
+    let w_mlp0 = nedo_metal.gpu.create_buffer_f16_from_f32(weights.mlp_0_w.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move w_mlp0)
+    let b_mlp0 = nedo_metal.gpu.create_buffer_f16_from_f32(weights.mlp_0_b.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move b_mlp0)
+    let w_mlp2 = nedo_metal.gpu.create_buffer_f16_from_f32(weights.mlp_2_w.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move w_mlp2)
+    let b_mlp2 = nedo_metal.gpu.create_buffer_f16_from_f32(weights.mlp_2_b.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move b_mlp2)
+    let w_on = nedo_metal.gpu.create_buffer_f16_from_f32(weights.out_norm_w.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move w_on)
+    let b_on = nedo_metal.gpu.create_buffer_f16_from_f32(weights.out_norm_b.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move b_on)
+    let w_d0 = nedo_metal.gpu.create_buffer_f16_from_f32(weights.dir_0_w.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move w_d0)
+    let b_d0 = nedo_metal.gpu.create_buffer_f16_from_f32(weights.dir_0_b.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move b_d0)
+    let w_d2 = nedo_metal.gpu.create_buffer_f16_from_f32(weights.dir_2_w.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move w_d2)
+    let b_d2 = nedo_metal.gpu.create_buffer_f16_from_f32(weights.dir_2_b.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move b_d2)
+    let w_s0 = nedo_metal.gpu.create_buffer_f32(weights.scale_0_w.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move w_s0)
+    let b_s0 = nedo_metal.gpu.create_buffer_f32(weights.scale_0_b.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move b_s0)
+    let w_s2 = nedo_metal.gpu.create_buffer_f32(weights.scale_2_w.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move w_s2)
+    let b_s2 = nedo_metal.gpu.create_buffer_f32(weights.scale_2_b.view_of())?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move b_s2)
+
+    let num_blocks = div_ceil_u32((num_verts * 3u64).to_u32(), 256u32).to_u64()
+    let buf_raw = nedo_metal.gpu.Gpu.create_buffer(num_verts * 3u64 * 4u64)?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move buf_raw)
+    let buf_blocks = nedo_metal.gpu.Gpu.create_buffer(num_blocks * 4u64)?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move buf_blocks)
+    let buf_scalars = nedo_metal.gpu.Gpu.create_buffer(16u64)?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move buf_scalars)
+    let buf_feat = nedo_metal.gpu.Gpu.create_buffer(num_verts * 9u64 * 2u64)?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move buf_feat)
+    let buf_h0 = nedo_metal.gpu.Gpu.create_buffer(num_verts * 96u64 * 2u64)?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move buf_h0)
+    let buf_h1 = nedo_metal.gpu.Gpu.create_buffer(num_verts * 96u64 * 2u64)?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move buf_h1)
+    let buf_norm = nedo_metal.gpu.Gpu.create_buffer(num_verts * 96u64 * 2u64)?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move buf_norm)
+    let buf_res = nedo_metal.gpu.Gpu.create_buffer(num_verts * 96u64 * 2u64)?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move buf_res)
+    let buf_nb = nedo_metal.gpu.Gpu.create_buffer(num_verts * 96u64 * 2u64)?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move buf_nb)
+    let buf_mlp = nedo_metal.gpu.Gpu.create_buffer(num_verts * 384u64 * 2u64)?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move buf_mlp)
+    let buf_dir = nedo_metal.gpu.Gpu.create_buffer(num_verts * 3u64 * 2u64)?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move buf_dir)
+    let buf_pool_partial = nedo_metal.gpu.Gpu.create_buffer(1024u64 * 96u64 * 4u64)?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move buf_pool_partial)
+    let buf_pool_blocks = nedo_metal.gpu.Gpu.create_buffer(32u64 * 96u64 * 4u64)?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move buf_pool_blocks)
+    let buf_pooled = nedo_metal.gpu.Gpu.create_buffer(96u64 * 4u64)?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move buf_pooled)
+    let buf_update = nedo_metal.gpu.Gpu.create_buffer(num_verts * 3u64 * 4u64)?
+    errdefer nedo_metal.gpu.Gpu.destroy_buffer(move buf_update)
+
+    GarmentNetwork {
+        num_verts,
+        lib,
+        p_rms_peak_blocks,
+        p_rms_peak_finish,
+        p_rms_sq_blocks,
+        p_rms_finish,
+        p_make_feat,
+        p_gemm,
+        p_norm,
+        p_neighbor_mean,
+        p_pool_rows,
+        p_pool_blocks,
+        p_pool_finish,
+        p_pool_small,
+        p_scale_head,
+        p_apply_scale,
+        p_vec_add,
+        p_commit_iter,
+        w_in0,
+        b_in0,
+        w_in2,
+        b_in2,
+        w_n1,
+        b_n1,
+        w_proj,
+        b_proj,
+        w_n2,
+        b_n2,
+        w_mlp0,
+        b_mlp0,
+        w_mlp2,
+        b_mlp2,
+        w_on,
+        b_on,
+        w_d0,
+        b_d0,
+        w_d2,
+        b_d2,
+        w_s0,
+        b_s0,
+        w_s2,
+        b_s2,
+        buf_raw,
+        buf_blocks,
+        buf_scalars,
+        buf_feat,
+        buf_h0,
+        buf_h1,
+        buf_norm,
+        buf_res,
+        buf_nb,
+        buf_mlp,
+        buf_dir,
+        buf_pool_partial,
+        buf_pool_blocks,
+        buf_pooled,
+        buf_update,
+    }
+}
+
+pub fn GarmentNetwork.destroy(move net: GarmentNetwork) needs { nedo_metal.gpu.Gpu } {
+    let GarmentNetwork {
+        num_verts: _,
+        lib,
+        p_rms_peak_blocks,
+        p_rms_peak_finish,
+        p_rms_sq_blocks,
+        p_rms_finish,
+        p_make_feat,
+        p_gemm,
+        p_norm,
+        p_neighbor_mean,
+        p_pool_rows,
+        p_pool_blocks,
+        p_pool_finish,
+        p_pool_small,
+        p_scale_head,
+        p_apply_scale,
+        p_vec_add,
+        p_commit_iter,
+        w_in0,
+        b_in0,
+        w_in2,
+        b_in2,
+        w_n1,
+        b_n1,
+        w_proj,
+        b_proj,
+        w_n2,
+        b_n2,
+        w_mlp0,
+        b_mlp0,
+        w_mlp2,
+        b_mlp2,
+        w_on,
+        b_on,
+        w_d0,
+        b_d0,
+        w_d2,
+        b_d2,
+        w_s0,
+        b_s0,
+        w_s2,
+        b_s2,
+        buf_raw,
+        buf_blocks,
+        buf_scalars,
+        buf_feat,
+        buf_h0,
+        buf_h1,
+        buf_norm,
+        buf_res,
+        buf_nb,
+        buf_mlp,
+        buf_dir,
+        buf_pool_partial,
+        buf_pool_blocks,
+        buf_pooled,
+        buf_update,
+    } = move net
+
+    nedo_metal.gpu.Gpu.destroy_buffer(move buf_update)
+    nedo_metal.gpu.Gpu.destroy_buffer(move buf_pooled)
+    nedo_metal.gpu.Gpu.destroy_buffer(move buf_pool_blocks)
+    nedo_metal.gpu.Gpu.destroy_buffer(move buf_pool_partial)
+    nedo_metal.gpu.Gpu.destroy_buffer(move buf_dir)
+    nedo_metal.gpu.Gpu.destroy_buffer(move buf_mlp)
+    nedo_metal.gpu.Gpu.destroy_buffer(move buf_nb)
+    nedo_metal.gpu.Gpu.destroy_buffer(move buf_res)
+    nedo_metal.gpu.Gpu.destroy_buffer(move buf_norm)
+    nedo_metal.gpu.Gpu.destroy_buffer(move buf_h1)
+    nedo_metal.gpu.Gpu.destroy_buffer(move buf_h0)
+    nedo_metal.gpu.Gpu.destroy_buffer(move buf_feat)
+    nedo_metal.gpu.Gpu.destroy_buffer(move buf_scalars)
+    nedo_metal.gpu.Gpu.destroy_buffer(move buf_blocks)
+    nedo_metal.gpu.Gpu.destroy_buffer(move buf_raw)
+
+    nedo_metal.gpu.Gpu.destroy_buffer(move b_s2)
+    nedo_metal.gpu.Gpu.destroy_buffer(move w_s2)
+    nedo_metal.gpu.Gpu.destroy_buffer(move b_s0)
+    nedo_metal.gpu.Gpu.destroy_buffer(move w_s0)
+    nedo_metal.gpu.Gpu.destroy_buffer(move b_d2)
+    nedo_metal.gpu.Gpu.destroy_buffer(move w_d2)
+    nedo_metal.gpu.Gpu.destroy_buffer(move b_d0)
+    nedo_metal.gpu.Gpu.destroy_buffer(move w_d0)
+    nedo_metal.gpu.Gpu.destroy_buffer(move b_on)
+    nedo_metal.gpu.Gpu.destroy_buffer(move w_on)
+    nedo_metal.gpu.Gpu.destroy_buffer(move b_mlp2)
+    nedo_metal.gpu.Gpu.destroy_buffer(move w_mlp2)
+    nedo_metal.gpu.Gpu.destroy_buffer(move b_mlp0)
+    nedo_metal.gpu.Gpu.destroy_buffer(move w_mlp0)
+    nedo_metal.gpu.Gpu.destroy_buffer(move b_n2)
+    nedo_metal.gpu.Gpu.destroy_buffer(move w_n2)
+    nedo_metal.gpu.Gpu.destroy_buffer(move b_proj)
+    nedo_metal.gpu.Gpu.destroy_buffer(move w_proj)
+    nedo_metal.gpu.Gpu.destroy_buffer(move b_n1)
+    nedo_metal.gpu.Gpu.destroy_buffer(move w_n1)
+    nedo_metal.gpu.Gpu.destroy_buffer(move b_in2)
+    nedo_metal.gpu.Gpu.destroy_buffer(move w_in2)
+    nedo_metal.gpu.Gpu.destroy_buffer(move b_in0)
+    nedo_metal.gpu.Gpu.destroy_buffer(move w_in0)
+
+    nedo_metal.gpu.Gpu.destroy_pipeline(move p_commit_iter)
+    nedo_metal.gpu.Gpu.destroy_pipeline(move p_vec_add)
+    nedo_metal.gpu.Gpu.destroy_pipeline(move p_apply_scale)
+    nedo_metal.gpu.Gpu.destroy_pipeline(move p_scale_head)
+    nedo_metal.gpu.Gpu.destroy_pipeline(move p_pool_small)
+    nedo_metal.gpu.Gpu.destroy_pipeline(move p_pool_finish)
+    nedo_metal.gpu.Gpu.destroy_pipeline(move p_pool_blocks)
+    nedo_metal.gpu.Gpu.destroy_pipeline(move p_pool_rows)
+    nedo_metal.gpu.Gpu.destroy_pipeline(move p_neighbor_mean)
+    nedo_metal.gpu.Gpu.destroy_pipeline(move p_norm)
+    nedo_metal.gpu.Gpu.destroy_pipeline(move p_gemm)
+    nedo_metal.gpu.Gpu.destroy_pipeline(move p_make_feat)
+    nedo_metal.gpu.Gpu.destroy_pipeline(move p_rms_finish)
+    nedo_metal.gpu.Gpu.destroy_pipeline(move p_rms_sq_blocks)
+    nedo_metal.gpu.Gpu.destroy_pipeline(move p_rms_peak_finish)
+    nedo_metal.gpu.Gpu.destroy_pipeline(move p_rms_peak_blocks)
+    nedo_metal.gpu.Gpu.destroy_library(move lib)
+}
+
+priv fn push_garment_gemm(
+    mut cmds: Vec<nedo_metal.gpu_ffi.DispatchCmd>,
+    pipe: nedo_metal.gpu.GpuPipe,
+    x: nedo_metal.gpu.GpuBuf,
+    w: nedo_metal.gpu.GpuBuf,
+    b: nedo_metal.gpu.GpuBuf,
+    y: nedo_metal.gpu.GpuBuf,
+    n_rows: u32,
+    in_dim: u32,
+    out_dim: u32,
+    act_mode: u32,
+) {
+    let tiles_x = div_ceil_u32(out_dim, 64u32)
+    let tiles_y = div_ceil_u32(n_rows, 32u32)
+    let dc = nedo_metal.gpu.cmd_compute_2d(
+        pipe,
+        tiles_x,
+        tiles_y,
+        32u32,
+        4u32,
+        true,
+        [x.raw_handle(), w.raw_handle(), b.raw_handle(), y.raw_handle()],
+    )
+    nedo_metal.gpu.cmd_push_u32(mut dc, n_rows)
+    nedo_metal.gpu.cmd_push_u32(mut dc, in_dim)
+    nedo_metal.gpu.cmd_push_u32(mut dc, out_dim)
+    nedo_metal.gpu.cmd_push_u32(mut dc, act_mode)
+    cmds.push(dc)
+}
+
+priv fn push_garment_norm(
+    mut cmds: Vec<nedo_metal.gpu_ffi.DispatchCmd>,
+    pipe: nedo_metal.gpu.GpuPipe,
+    x: nedo_metal.gpu.GpuBuf,
+    skip: nedo_metal.gpu.GpuBuf,
+    w: nedo_metal.gpu.GpuBuf,
+    b: nedo_metal.gpu.GpuBuf,
+    norm_out: nedo_metal.gpu.GpuBuf,
+    res_out: nedo_metal.gpu.GpuBuf,
+    nv: u32,
+    add_skip: u32,
+    save_res: u32,
+) {
+    let dc = nedo_metal.gpu.cmd_compute(
+        pipe,
+        nv * 32u32,
+        256u32,
+        [x.raw_handle(), skip.raw_handle(), w.raw_handle(), b.raw_handle(), norm_out.raw_handle(), res_out.raw_handle()],
+    )
+    nedo_metal.gpu.cmd_push_u32(mut dc, nv)
+    nedo_metal.gpu.cmd_push_u32(mut dc, add_skip)
+    nedo_metal.gpu.cmd_push_u32(mut dc, save_res)
+    nedo_metal.gpu.cmd_push_f32(mut dc, LAYERNORM_EPS)
+    cmds.push(dc)
+}
+
+// Appends all compute dispatches for one FP16/FP32-acc Garment NeDO forward pass into `cmds`.
+pub fn GarmentNetwork.encode_forward(
+    net: GarmentNetwork,
+    grad: nedo_metal.gpu.GpuBuf,
+    prev_grad: nedo_metal.gpu.GpuBuf,
+    prev_update: nedo_metal.gpu.GpuBuf,
+    log_scale: nedo_metal.gpu.GpuBuf,
+    indices: nedo_metal.gpu.GpuBuf,
+    degree: nedo_metal.gpu.GpuBuf,
+    max_deg: u32,
+    mut cmds: Vec<nedo_metal.gpu_ffi.DispatchCmd>,
+) {
+    let nv = net.num_verts.to_u32()
+    let num_blocks = div_ceil_u32(nv * 3u32, 256u32)
+    let denom_count = (net.num_verts * 3u64).to_f32()
+
+    // 1-4: FP32 RMS reduction
+    let c1 = nedo_metal.gpu.cmd_compute_2d(
+        net.p_rms_peak_blocks,
+        num_blocks,
+        1u32,
+        256u32,
+        1u32,
+        true,
+        [grad.raw_handle(), net.buf_raw.raw_handle(), net.buf_blocks.raw_handle()],
+    )
+    nedo_metal.gpu.cmd_push_u32(mut c1, nv)
+    nedo_metal.gpu.cmd_push_u32(mut c1, num_blocks)
+    nedo_metal.gpu.cmd_push_f32(mut c1, denom_count)
+    cmds.push(c1)
+
+    let c2 = nedo_metal.gpu.cmd_compute_2d(
+        net.p_rms_peak_finish,
+        1u32,
+        1u32,
+        256u32,
+        1u32,
+        true,
+        [net.buf_blocks.raw_handle(), net.buf_scalars.raw_handle()],
+    )
+    nedo_metal.gpu.cmd_push_u32(mut c2, nv)
+    nedo_metal.gpu.cmd_push_u32(mut c2, num_blocks)
+    nedo_metal.gpu.cmd_push_f32(mut c2, denom_count)
+    cmds.push(c2)
+
+    let c3 = nedo_metal.gpu.cmd_compute_2d(
+        net.p_rms_sq_blocks,
+        num_blocks,
+        1u32,
+        256u32,
+        1u32,
+        true,
+        [net.buf_raw.raw_handle(), net.buf_scalars.raw_handle(), net.buf_blocks.raw_handle()],
+    )
+    nedo_metal.gpu.cmd_push_u32(mut c3, nv)
+    nedo_metal.gpu.cmd_push_u32(mut c3, num_blocks)
+    nedo_metal.gpu.cmd_push_f32(mut c3, denom_count)
+    cmds.push(c3)
+
+    let c4 = nedo_metal.gpu.cmd_compute_2d(
+        net.p_rms_finish,
+        1u32,
+        1u32,
+        256u32,
+        1u32,
+        true,
+        [net.buf_blocks.raw_handle(), net.buf_scalars.raw_handle()],
+    )
+    nedo_metal.gpu.cmd_push_u32(mut c4, nv)
+    nedo_metal.gpu.cmd_push_u32(mut c4, num_blocks)
+    nedo_metal.gpu.cmd_push_f32(mut c4, denom_count)
+    cmds.push(c4)
+
+    // 5: FP32 -> FP16 features [N, 9]
+    let c5 = nedo_metal.gpu.cmd_compute(
+        net.p_make_feat,
+        nv,
+        128u32,
+        [
+            net.buf_raw.raw_handle(),
+            prev_grad.raw_handle(),
+            prev_update.raw_handle(),
+            log_scale.raw_handle(),
+            net.buf_scalars.raw_handle(),
+            net.buf_feat.raw_handle(),
+        ],
+    )
+    nedo_metal.gpu.cmd_push_u32(mut c5, nv)
+    cmds.push(c5)
+
+    // 6-7: input_encoder (9 -> 96 SiLU -> 96)
+    push_garment_gemm(mut cmds, net.p_gemm, net.buf_feat, net.w_in0, net.b_in0, net.buf_h0, nv, 9u32, 96u32, 1u32)
+    push_garment_gemm(mut cmds, net.p_gemm, net.buf_h0, net.w_in2, net.b_in2, net.buf_h1, nv, 96u32, 96u32, 0u32)
+
+    // 8: norm1(buf_h1) -> buf_norm
+    push_garment_norm(mut cmds, net.p_norm, net.buf_h1, net.buf_h1, net.w_n1, net.b_n1, net.buf_norm, net.buf_res, nv, 0u32, 0u32)
+
+    // 9: 8-part FP16 neighbor mean -> buf_nb
+    let c9 = nedo_metal.gpu.cmd_compute(
+        net.p_neighbor_mean,
+        nv * 24u32,
+        128u32,
+        [net.buf_norm.raw_handle(), indices.raw_handle(), degree.raw_handle(), net.buf_nb.raw_handle()],
+    )
+    nedo_metal.gpu.cmd_push_u32(mut c9, nv)
+    nedo_metal.gpu.cmd_push_u32(mut c9, max_deg)
+    cmds.push(c9)
+
+    // 10: projection(buf_nb) -> buf_h0
+    push_garment_gemm(mut cmds, net.p_gemm, net.buf_nb, net.w_proj, net.b_proj, net.buf_h0, nv, 96u32, 96u32, 0u32)
+
+    // 11: fused skip + save residual + norm2: z, residual = _norm(proj, norm2, skip=h1, save=true)
+    push_garment_norm(mut cmds, net.p_norm, net.buf_h0, net.buf_h1, net.w_n2, net.b_n2, net.buf_norm, net.buf_res, nv, 1u32, 1u32)
+
+    // 12-13: mlp (96 -> 384 GELU -> 96)
+    push_garment_gemm(mut cmds, net.p_gemm, net.buf_norm, net.w_mlp0, net.b_mlp0, net.buf_mlp, nv, 96u32, 384u32, 2u32)
+    push_garment_gemm(mut cmds, net.p_gemm, net.buf_mlp, net.w_mlp2, net.b_mlp2, net.buf_h0, nv, 384u32, 96u32, 0u32)
+
+    // 14: fused skip + output_norm: hidden = _norm(mlp_out, output_norm, skip=buf_res, save=false) -> buf_norm
+    push_garment_norm(mut cmds, net.p_norm, net.buf_h0, net.buf_res, net.w_on, net.b_on, net.buf_norm, net.buf_res, nv, 1u32, 0u32)
+
+    // 15-16: direction_head (96 -> 96 SiLU -> 3 tanh)
+    push_garment_gemm(mut cmds, net.p_gemm, net.buf_norm, net.w_d0, net.b_d0, net.buf_h0, nv, 96u32, 96u32, 1u32)
+    push_garment_gemm(mut cmds, net.p_gemm, net.buf_h0, net.w_d2, net.b_d2, net.buf_dir, nv, 96u32, 3u32, 3u32)
+
+    // 17: global pool (exact MLX two-pass for N >= 8192, direct FP32 mean for N < 8192)
+    if net.num_verts >= 8192u64 {
+        let p1 = nedo_metal.gpu.cmd_compute(
+            net.p_pool_rows,
+            1024u32 * 24u32,
+            128u32,
+            [net.buf_norm.raw_handle(), net.buf_pool_partial.raw_handle()],
+        )
+        nedo_metal.gpu.cmd_push_u32(mut p1, nv)
+        cmds.push(p1)
+
+        let p2 = nedo_metal.gpu.cmd_compute(
+            net.p_pool_blocks,
+            32u32 * 96u32 * 32u32,
+            128u32,
+            [net.buf_pool_partial.raw_handle(), net.buf_pool_blocks.raw_handle()],
+        )
+        cmds.push(p2)
+
+        let p3 = nedo_metal.gpu.cmd_compute(
+            net.p_pool_finish,
+            96u32,
+            96u32,
+            [net.buf_pool_blocks.raw_handle(), net.buf_pooled.raw_handle()],
+        )
+        nedo_metal.gpu.cmd_push_u32(mut p3, nv)
+        cmds.push(p3)
+    } else {
+        let ps = nedo_metal.gpu.cmd_compute(
+            net.p_pool_small,
+            96u32,
+            96u32,
+            [net.buf_norm.raw_handle(), net.buf_pooled.raw_handle()],
+        )
+        nedo_metal.gpu.cmd_push_u32(mut ps, nv)
+        cmds.push(ps)
+    }
+
+    // 18: FP32 scale_head
+    let cs = nedo_metal.gpu.cmd_compute_2d(
+        net.p_scale_head,
+        1u32,
+        1u32,
+        96u32,
+        1u32,
+        true,
+        [
+            net.buf_pooled.raw_handle(),
+            net.w_s0.raw_handle(),
+            net.b_s0.raw_handle(),
+            net.w_s2.raw_handle(),
+            net.b_s2.raw_handle(),
+            log_scale.raw_handle(),
+        ],
+    )
+    cmds.push(cs)
+
+    // 19: apply FP32 exp(log_scale) * float(direction) -> buf_update
+    let ca = nedo_metal.gpu.cmd_compute(
+        net.p_apply_scale,
+        nv * 3u32,
+        128u32,
+        [net.buf_dir.raw_handle(), log_scale.raw_handle(), net.buf_update.raw_handle()],
+    )
+    nedo_metal.gpu.cmd_push_u32(mut ca, nv)
+    cmds.push(ca)
+}
