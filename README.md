@@ -53,6 +53,7 @@ Contributions and benchmark reports are welcome. To compare your Mac with the M1
 | Path | Contents |
 | :--- | :--- |
 | [src/nedo_metal/](src/nedo_metal/) | Learned optimizer, cloth mechanics, Metal contact search and renderers |
+| [rust/](rust/) | Native Rust + Metal port (`nedo-metal-rs`) with zero Python/MLX/Warp runtime dependencies ([build & benchmark guide](rust/README.md)) |
 | [checkpoints/](checkpoints/) | Authors’ trained weights converted to safetensors |
 | [examples/](examples/) | Run the two-layer outfit or experiment with a small hanging sheet |
 | [config.yaml](config.yaml) · [infer.py](infer.py) · [render.py](render.py) | Defaults and trajectory tools for the hanging sheet |
