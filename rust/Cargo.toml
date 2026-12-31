@@ -1,0 +1,42 @@
+[package]
+name = "nedo-metal-rs"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Native Rust + Apple Silicon Metal port of Neural Deformable Optimizer (NeDO-Metal)"
+
+[[bin]]
+name = "nedo-metal-rs"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+bytemuck = { version = "1", features = ["derive"] }
+clap = { version = "4", features = ["derive"] }
+half = { version = "2", features = ["bytemuck"] }
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSString", "NSError", "NSAutoreleasePool"] }
+objc2-metal = { version = "0.3", features = [
+    "MTLDevice",
+    "MTLCommandQueue",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLComputeCommandEncoder",
+    "MTLComputePipeline",
+    "MTLBuffer",
+    "MTLResource",
+    "MTLLibrary",
+    "MTLTypes",
+] }
+rayon = "1"
+safetensors = "0.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
