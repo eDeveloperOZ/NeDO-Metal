@@ -1,7 +1,8 @@
 // Thin, generic Objective-C ARC Metal bridge for NeDO-Metal (Blood).
 // Contains ZERO physics, neural-network, BVH, collision, or solver logic.
 // Exposes only low-level Metal device, library, pipeline, buffer, and batched
-// compute/blit command replay primitives with live-handle and bounds validation.
+// synchronous compute/blit command replay primitives with monotonic never-reused
+// handle IDs, live-handle checks, and strict bounds validation.
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -32,10 +33,11 @@ typedef struct {
 @interface NedoMetalContext : NSObject
 @property (nonatomic, strong) id<MTLDevice> device;
 @property (nonatomic, strong) id<MTLCommandQueue> queue;
-@property (nonatomic, strong) id<MTLCommandBuffer> lastCmd;
-@property (nonatomic, strong) NSMutableSet<NSNumber *> *liveLibraries;
-@property (nonatomic, strong) NSMutableSet<NSNumber *> *livePipelines;
-@property (nonatomic, strong) NSMutableSet<NSNumber *> *liveBuffers;
+@property (nonatomic, strong) NSLock *registryLock;
+@property (nonatomic, assign) uint64_t nextHandleId;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, id<MTLLibrary>> *libraries;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, id<MTLComputePipelineState>> *pipelines;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, id<MTLBuffer>> *buffers;
 @end
 
 @implementation NedoMetalContext
@@ -66,10 +68,11 @@ uint64_t nedo_metal_init(char *err_buf, size_t err_cap) {
         NedoMetalContext *ctx = [[NedoMetalContext alloc] init];
         ctx.device = device;
         ctx.queue = queue;
-        ctx.lastCmd = nil;
-        ctx.liveLibraries = [NSMutableSet set];
-        ctx.livePipelines = [NSMutableSet set];
-        ctx.liveBuffers = [NSMutableSet set];
+        ctx.registryLock = [[NSLock alloc] init];
+        ctx.nextHandleId = 1;
+        ctx.libraries = [NSMutableDictionary dictionary];
+        ctx.pipelines = [NSMutableDictionary dictionary];
+        ctx.buffers = [NSMutableDictionary dictionary];
         return (uint64_t)(uintptr_t)CFBridgingRetain(ctx);
     }
 }
@@ -78,25 +81,11 @@ void nedo_metal_destroy(uint64_t ctx_handle) {
     if (!ctx_handle) return;
     @autoreleasepool {
         NedoMetalContext *ctx = CFBridgingRelease((void *)(uintptr_t)ctx_handle);
-        if (ctx.lastCmd) {
-            [ctx.lastCmd waitUntilCompleted];
-            ctx.lastCmd = nil;
-        }
-        for (NSNumber *h in [ctx.liveBuffers copy]) {
-            id<MTLBuffer> b = CFBridgingRelease((void *)(uintptr_t)[h unsignedLongLongValue]);
-            (void)b;
-        }
-        [ctx.liveBuffers removeAllObjects];
-        for (NSNumber *h in [ctx.livePipelines copy]) {
-            id<MTLComputePipelineState> p = CFBridgingRelease((void *)(uintptr_t)[h unsignedLongLongValue]);
-            (void)p;
-        }
-        [ctx.livePipelines removeAllObjects];
-        for (NSNumber *h in [ctx.liveLibraries copy]) {
-            id<MTLLibrary> l = CFBridgingRelease((void *)(uintptr_t)[h unsignedLongLongValue]);
-            (void)l;
-        }
-        [ctx.liveLibraries removeAllObjects];
+        [ctx.registryLock lock];
+        [ctx.buffers removeAllObjects];
+        [ctx.pipelines removeAllObjects];
+        [ctx.libraries removeAllObjects];
+        [ctx.registryLock unlock];
         ctx.queue = nil;
         ctx.device = nil;
     }
@@ -155,8 +144,10 @@ uint64_t nedo_metal_compile_library(
             write_err(err_buf, err_cap, msg);
             return 0;
         }
-        uint64_t handle = (uint64_t)(uintptr_t)CFBridgingRetain(lib);
-        [ctx.liveLibraries addObject:@(handle)];
+        [ctx.registryLock lock];
+        uint64_t handle = ctx.nextHandleId++;
+        ctx.libraries[@(handle)] = lib;
+        [ctx.registryLock unlock];
         return handle;
     }
 }
@@ -165,11 +156,9 @@ void nedo_metal_destroy_library(uint64_t ctx_handle, uint64_t lib_handle) {
     if (!ctx_handle || !lib_handle) return;
     @autoreleasepool {
         NedoMetalContext *ctx = (__bridge NedoMetalContext *)(void *)(uintptr_t)ctx_handle;
-        NSNumber *key = @(lib_handle);
-        if (![ctx.liveLibraries containsObject:key]) return;
-        [ctx.liveLibraries removeObject:key];
-        id<MTLLibrary> lib = CFBridgingRelease((void *)(uintptr_t)lib_handle);
-        (void)lib;
+        [ctx.registryLock lock];
+        [ctx.libraries removeObjectForKey:@(lib_handle)];
+        [ctx.registryLock unlock];
     }
 }
 
@@ -187,11 +176,13 @@ uint64_t nedo_metal_create_pipeline(
     }
     @autoreleasepool {
         NedoMetalContext *ctx = (__bridge NedoMetalContext *)(void *)(uintptr_t)ctx_handle;
-        if (![ctx.liveLibraries containsObject:@(lib_handle)]) {
+        [ctx.registryLock lock];
+        id<MTLLibrary> lib = ctx.libraries[@(lib_handle)];
+        [ctx.registryLock unlock];
+        if (!lib) {
             write_err(err_buf, err_cap, @"invalid or destroyed library handle");
             return 0;
         }
-        id<MTLLibrary> lib = (__bridge id<MTLLibrary>)(void *)(uintptr_t)lib_handle;
         NSString *name = [[NSString alloc] initWithBytes:fn_name
                                                   length:fn_len
                                                 encoding:NSUTF8StringEncoding];
@@ -211,8 +202,10 @@ uint64_t nedo_metal_create_pipeline(
             write_err(err_buf, err_cap, msg);
             return 0;
         }
-        uint64_t handle = (uint64_t)(uintptr_t)CFBridgingRetain(pipe);
-        [ctx.livePipelines addObject:@(handle)];
+        [ctx.registryLock lock];
+        uint64_t handle = ctx.nextHandleId++;
+        ctx.pipelines[@(handle)] = pipe;
+        [ctx.registryLock unlock];
         return handle;
     }
 }
@@ -221,11 +214,9 @@ void nedo_metal_destroy_pipeline(uint64_t ctx_handle, uint64_t pipe_handle) {
     if (!ctx_handle || !pipe_handle) return;
     @autoreleasepool {
         NedoMetalContext *ctx = (__bridge NedoMetalContext *)(void *)(uintptr_t)ctx_handle;
-        NSNumber *key = @(pipe_handle);
-        if (![ctx.livePipelines containsObject:key]) return;
-        [ctx.livePipelines removeObject:key];
-        id<MTLComputePipelineState> pipe = CFBridgingRelease((void *)(uintptr_t)pipe_handle);
-        (void)pipe;
+        [ctx.registryLock lock];
+        [ctx.pipelines removeObjectForKey:@(pipe_handle)];
+        [ctx.registryLock unlock];
     }
 }
 
@@ -238,8 +229,10 @@ uint64_t nedo_metal_create_buffer(uint64_t ctx_handle, size_t size_bytes) {
                                                     options:MTLResourceStorageModeShared];
         if (!buf) return 0;
         memset([buf contents], 0, alloc_size);
-        uint64_t handle = (uint64_t)(uintptr_t)CFBridgingRetain(buf);
-        [ctx.liveBuffers addObject:@(handle)];
+        [ctx.registryLock lock];
+        uint64_t handle = ctx.nextHandleId++;
+        ctx.buffers[@(handle)] = buf;
+        [ctx.registryLock unlock];
         return handle;
     }
 }
@@ -252,14 +245,17 @@ int32_t nedo_metal_upload_buffer(
     size_t len
 ) {
     if (!ctx_handle || !buf_handle) return -1;
-    if (len == 0) return 0;
-    if (!data) return -1;
+    if (len > 0 && !data) return -1;
     @autoreleasepool {
         NedoMetalContext *ctx = (__bridge NedoMetalContext *)(void *)(uintptr_t)ctx_handle;
-        if (![ctx.liveBuffers containsObject:@(buf_handle)]) return -4;
-        id<MTLBuffer> buf = (__bridge id<MTLBuffer>)(void *)(uintptr_t)buf_handle;
+        [ctx.registryLock lock];
+        id<MTLBuffer> buf = ctx.buffers[@(buf_handle)];
+        [ctx.registryLock unlock];
+        if (!buf) return -4;
         if (dst_offset > buf.length || len > buf.length - dst_offset) return -2;
-        memcpy((uint8_t *)[buf contents] + dst_offset, data, len);
+        if (len > 0) {
+            memcpy((uint8_t *)[buf contents] + dst_offset, data, len);
+        }
         return 0;
     }
 }
@@ -272,14 +268,17 @@ int32_t nedo_metal_download_buffer(
     size_t len
 ) {
     if (!ctx_handle || !buf_handle) return -1;
-    if (len == 0) return 0;
-    if (!data) return -1;
+    if (len > 0 && !data) return -1;
     @autoreleasepool {
         NedoMetalContext *ctx = (__bridge NedoMetalContext *)(void *)(uintptr_t)ctx_handle;
-        if (![ctx.liveBuffers containsObject:@(buf_handle)]) return -4;
-        id<MTLBuffer> buf = (__bridge id<MTLBuffer>)(void *)(uintptr_t)buf_handle;
+        [ctx.registryLock lock];
+        id<MTLBuffer> buf = ctx.buffers[@(buf_handle)];
+        [ctx.registryLock unlock];
+        if (!buf) return -4;
         if (src_offset > buf.length || len > buf.length - src_offset) return -2;
-        memcpy(data, (const uint8_t *)[buf contents] + src_offset, len);
+        if (len > 0) {
+            memcpy(data, (const uint8_t *)[buf contents] + src_offset, len);
+        }
         return 0;
     }
 }
@@ -318,11 +317,9 @@ void nedo_metal_destroy_buffer(uint64_t ctx_handle, uint64_t buf_handle) {
     if (!ctx_handle || !buf_handle) return;
     @autoreleasepool {
         NedoMetalContext *ctx = (__bridge NedoMetalContext *)(void *)(uintptr_t)ctx_handle;
-        NSNumber *key = @(buf_handle);
-        if (![ctx.liveBuffers containsObject:key]) return;
-        [ctx.liveBuffers removeObject:key];
-        id<MTLBuffer> buf = CFBridgingRelease((void *)(uintptr_t)buf_handle);
-        (void)buf;
+        [ctx.registryLock lock];
+        [ctx.buffers removeObjectForKey:@(buf_handle)];
+        [ctx.registryLock unlock];
     }
 }
 
@@ -330,7 +327,6 @@ int32_t nedo_metal_submit_batch(
     uint64_t ctx_handle,
     const NedoDispatchCmd *cmds,
     size_t count,
-    uint32_t wait_complete,
     char *err_buf,
     size_t err_cap
 ) {
@@ -339,20 +335,6 @@ int32_t nedo_metal_submit_batch(
         return -1;
     }
     if (count == 0) {
-        if (wait_complete) {
-            @autoreleasepool {
-                NedoMetalContext *ctx = (__bridge NedoMetalContext *)(void *)(uintptr_t)ctx_handle;
-                if (ctx.lastCmd) {
-                    [ctx.lastCmd waitUntilCompleted];
-                    if (ctx.lastCmd.error) {
-                        write_err(err_buf, err_cap, [ctx.lastCmd.error localizedDescription]);
-                        ctx.lastCmd = nil;
-                        return -3;
-                    }
-                    ctx.lastCmd = nil;
-                }
-            }
-        }
         return 0;
     }
     if (!cmds) {
@@ -362,67 +344,102 @@ int32_t nedo_metal_submit_batch(
     @autoreleasepool {
         NedoMetalContext *ctx = (__bridge NedoMetalContext *)(void *)(uintptr_t)ctx_handle;
 
-        // Validate every command, handle, and byte range BEFORE encoding onto the GPU.
+        // Resolve and validate every handle, dimension, and byte range under lock BEFORE encoding.
+        NSMutableArray *resolvedPipes = [NSMutableArray arrayWithCapacity:count];
+        NSMutableArray *resolvedBufs = [NSMutableArray arrayWithCapacity:count];
+
+        [ctx.registryLock lock];
+        int32_t val_err = 0;
+        NSString *val_msg = nil;
+
         for (size_t i = 0; i < count; ++i) {
             const NedoDispatchCmd *c = &cmds[i];
             if (c->op == 0) {
                 if (c->num_buffers > 12) {
-                    write_err(err_buf, err_cap, @"compute dispatch exceeds 12-buffer limit");
-                    return -6;
+                    val_err = -6;
+                    val_msg = @"compute dispatch exceeds 12-buffer limit";
+                    break;
                 }
                 if (c->inline_len > 64) {
-                    write_err(err_buf, err_cap, @"compute dispatch inline payload exceeds 64-byte limit");
-                    return -7;
+                    val_err = -7;
+                    val_msg = @"compute dispatch inline payload exceeds 64-byte limit";
+                    break;
                 }
-                if (!c->pipeline || ![ctx.livePipelines containsObject:@(c->pipeline)]) {
-                    write_err(err_buf, err_cap, @"invalid or destroyed pipeline handle in compute dispatch");
-                    return -4;
+                if (c->grid_x == 0 || c->grid_y == 0 || c->grid_z == 0 ||
+                    c->tg_x == 0 || c->tg_y == 0 || c->tg_z == 0) {
+                    val_err = -8;
+                    val_msg = @"compute dispatch has zero grid or threadgroup dimension";
+                    break;
                 }
+                id<MTLComputePipelineState> pipe = ctx.pipelines[@(c->pipeline)];
+                if (!pipe) {
+                    val_err = -4;
+                    val_msg = @"invalid or destroyed pipeline handle in compute dispatch";
+                    break;
+                }
+                NSMutableArray *cmdBufs = [NSMutableArray arrayWithCapacity:c->num_buffers];
                 for (uint32_t b = 0; b < c->num_buffers; ++b) {
-                    uint64_t bh = c->buffers[b];
-                    if (!bh || ![ctx.liveBuffers containsObject:@(bh)]) {
-                        write_err(err_buf, err_cap, @"invalid or destroyed buffer handle in compute dispatch");
-                        return -4;
+                    id<MTLBuffer> buf = ctx.buffers[@(c->buffers[b])];
+                    if (!buf) {
+                        val_err = -4;
+                        val_msg = @"invalid or destroyed buffer handle in compute dispatch";
+                        break;
                     }
-                    id<MTLBuffer> buf = (__bridge id<MTLBuffer>)(void *)(uintptr_t)bh;
-                    if (c->offsets[b] > buf.length) {
-                        write_err(err_buf, err_cap, @"buffer offset exceeds buffer length in compute dispatch");
-                        return -2;
+                    if (c->offsets[b] >= buf.length) {
+                        val_err = -2;
+                        val_msg = @"buffer offset must be strictly less than buffer length";
+                        break;
                     }
+                    [cmdBufs addObject:buf];
                 }
+                if (val_err != 0) break;
+                [resolvedPipes addObject:pipe];
+                [resolvedBufs addObject:cmdBufs];
             } else if (c->op == 1) {
-                uint64_t bh = c->buffers[0];
-                if (!bh || ![ctx.liveBuffers containsObject:@(bh)]) {
-                    write_err(err_buf, err_cap, @"invalid or destroyed buffer handle in blit_fill");
-                    return -4;
+                id<MTLBuffer> dst = ctx.buffers[@(c->buffers[0])];
+                if (!dst) {
+                    val_err = -4;
+                    val_msg = @"invalid or destroyed buffer handle in blit_fill";
+                    break;
                 }
-                id<MTLBuffer> dst = (__bridge id<MTLBuffer>)(void *)(uintptr_t)bh;
-                if (c->offsets[0] > dst.length || c->blit_size > dst.length - c->offsets[0]) {
-                    write_err(err_buf, err_cap, @"blit_fill byte range out of bounds");
-                    return -2;
+                if (c->offsets[0] >= dst.length || c->blit_size > dst.length - c->offsets[0]) {
+                    val_err = -2;
+                    val_msg = @"blit_fill byte range out of bounds";
+                    break;
                 }
+                [resolvedPipes addObject:[NSNull null]];
+                [resolvedBufs addObject:@[dst]];
             } else if (c->op == 2) {
-                uint64_t sh = c->buffers[0];
-                uint64_t dh = c->buffers[1];
-                if (!sh || ![ctx.liveBuffers containsObject:@(sh)] ||
-                    !dh || ![ctx.liveBuffers containsObject:@(dh)]) {
-                    write_err(err_buf, err_cap, @"invalid or destroyed buffer handle in blit_copy");
-                    return -4;
+                id<MTLBuffer> src = ctx.buffers[@(c->buffers[0])];
+                id<MTLBuffer> dst = ctx.buffers[@(c->buffers[1])];
+                if (!src || !dst) {
+                    val_err = -4;
+                    val_msg = @"invalid or destroyed buffer handle in blit_copy";
+                    break;
                 }
-                id<MTLBuffer> src = (__bridge id<MTLBuffer>)(void *)(uintptr_t)sh;
-                id<MTLBuffer> dst = (__bridge id<MTLBuffer>)(void *)(uintptr_t)dh;
-                if (c->offsets[0] > src.length || c->blit_size > src.length - c->offsets[0]) {
-                    write_err(err_buf, err_cap, @"blit_copy source byte range out of bounds");
-                    return -2;
+                if (c->offsets[0] >= src.length || c->blit_size > src.length - c->offsets[0]) {
+                    val_err = -2;
+                    val_msg = @"blit_copy source byte range out of bounds";
+                    break;
                 }
-                if (c->offsets[1] > dst.length || c->blit_size > dst.length - c->offsets[1]) {
-                    write_err(err_buf, err_cap, @"blit_copy destination byte range out of bounds");
-                    return -2;
+                if (c->offsets[1] >= dst.length || c->blit_size > dst.length - c->offsets[1]) {
+                    val_err = -2;
+                    val_msg = @"blit_copy destination byte range out of bounds";
+                    break;
                 }
+                [resolvedPipes addObject:[NSNull null]];
+                [resolvedBufs addObject:@[src, dst]];
             } else {
-                write_err(err_buf, err_cap, @"unknown dispatch op");
-                return -5;
+                val_err = -5;
+                val_msg = @"unknown dispatch op";
+                break;
             }
+        }
+        [ctx.registryLock unlock];
+
+        if (val_err != 0) {
+            write_err(err_buf, err_cap, val_msg);
+            return val_err;
         }
 
         id<MTLCommandBuffer> cmdBuf = [ctx.queue commandBuffer];
@@ -447,11 +464,11 @@ int32_t nedo_metal_submit_batch(
                         return -2;
                     }
                 }
-                id<MTLComputePipelineState> pipe =
-                    (__bridge id<MTLComputePipelineState>)(void *)(uintptr_t)c->pipeline;
+                id<MTLComputePipelineState> pipe = resolvedPipes[i];
+                NSArray *cmdBufs = resolvedBufs[i];
                 [compEnc setComputePipelineState:pipe];
                 for (uint32_t b = 0; b < c->num_buffers; ++b) {
-                    id<MTLBuffer> buf = (__bridge id<MTLBuffer>)(void *)(uintptr_t)c->buffers[b];
+                    id<MTLBuffer> buf = cmdBufs[b];
                     [compEnc setBuffer:buf offset:(NSUInteger)c->offsets[b] atIndex:(NSUInteger)b];
                 }
                 if (c->inline_len > 0) {
@@ -460,16 +477,8 @@ int32_t nedo_metal_submit_batch(
                 if (c->tg_mem_bytes > 0) {
                     [compEnc setThreadgroupMemoryLength:(NSUInteger)c->tg_mem_bytes atIndex:0];
                 }
-                MTLSize grid = MTLSizeMake(
-                    c->grid_x ? c->grid_x : 1,
-                    c->grid_y ? c->grid_y : 1,
-                    c->grid_z ? c->grid_z : 1
-                );
-                MTLSize tg = MTLSizeMake(
-                    c->tg_x ? c->tg_x : 1,
-                    c->tg_y ? c->tg_y : 1,
-                    c->tg_z ? c->tg_z : 1
-                );
+                MTLSize grid = MTLSizeMake(c->grid_x, c->grid_y, c->grid_z);
+                MTLSize tg = MTLSizeMake(c->tg_x, c->tg_y, c->tg_z);
                 if (c->use_threadgroups) {
                     [compEnc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
                 } else {
@@ -487,16 +496,17 @@ int32_t nedo_metal_submit_batch(
                         return -2;
                     }
                 }
+                NSArray *cmdBufs = resolvedBufs[i];
                 if (c->op == 1) {
-                    id<MTLBuffer> dst = (__bridge id<MTLBuffer>)(void *)(uintptr_t)c->buffers[0];
+                    id<MTLBuffer> dst = cmdBufs[0];
                     if (c->blit_size > 0) {
                         [blitEnc fillBuffer:dst
                                       range:NSMakeRange((NSUInteger)c->offsets[0], (NSUInteger)c->blit_size)
                                       value:(uint8_t)(c->fill_byte & 0xFFu)];
                     }
                 } else {
-                    id<MTLBuffer> src = (__bridge id<MTLBuffer>)(void *)(uintptr_t)c->buffers[0];
-                    id<MTLBuffer> dst = (__bridge id<MTLBuffer>)(void *)(uintptr_t)c->buffers[1];
+                    id<MTLBuffer> src = cmdBufs[0];
+                    id<MTLBuffer> dst = cmdBufs[1];
                     if (c->blit_size > 0) {
                         [blitEnc copyFromBuffer:src
                                    sourceOffset:(NSUInteger)c->offsets[0]
@@ -510,16 +520,12 @@ int32_t nedo_metal_submit_batch(
         if (compEnc) [compEnc endEncoding];
         if (blitEnc) [blitEnc endEncoding];
 
+        // Synchronous-only submission: guarantees all GPU reads/writes complete before returning.
         [cmdBuf commit];
-        if (wait_complete) {
-            [cmdBuf waitUntilCompleted];
-            ctx.lastCmd = nil;
-            if (cmdBuf.error) {
-                write_err(err_buf, err_cap, [cmdBuf.error localizedDescription]);
-                return -3;
-            }
-        } else {
-            ctx.lastCmd = cmdBuf;
+        [cmdBuf waitUntilCompleted];
+        if (cmdBuf.error) {
+            write_err(err_buf, err_cap, [cmdBuf.error localizedDescription]);
+            return -3;
         }
         return 0;
     }

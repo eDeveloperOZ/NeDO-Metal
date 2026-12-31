@@ -187,13 +187,13 @@ pub fn run_bench_network(
             search_r,
             mut forces,
         )?
-        let cmds = Vec.new<nedo_metal.gpu_ffi.DispatchCmd>()
+        let cmds = Vec.new<nedo_metal.gpu.DispatchCmd>()
         dat.encode_project(
             b_prev, b_inertial, b_ref, vt_pairs.b_ids, ee_pairs.b_ids,
             nvt, vt_pairs.b_left, vt_pairs.b_right, nee, ee_pairs.b_left, ee_pairs.b_right,
             b_cand, nedo_metal.two_layers.DAT_RADIUS, nedo_metal.two_layers.GAMMA, mut cmds,
         )?
-        nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
+        nedo_metal.gpu.Gpu.submit_batch(cmds.view_of())?
         let rf0 = nedo_metal.gpu.download_u32(dat.b_refresh, 0u64, 1u64)?
         if rf0[0u64] != 0u32 {
             let (nv2, ne2) = nedo_metal.two_layers.refresh_vt_ee_pairs(
@@ -210,23 +210,23 @@ pub fn run_bench_network(
                 nvt, vt_pairs.b_left, vt_pairs.b_right, nee, ee_pairs.b_left, ee_pairs.b_right,
                 mut cmds,
             )?
-            nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
+            nedo_metal.gpu.Gpu.submit_batch(cmds.view_of())?
 
             // Snapshot exact real input tensors for this iteration into owned linear Vecs
             cap_grads.push_linear(nedo_metal.gpu.Gpu.create_buffer(pos_bytes)?)
             cap_pgs.push_linear(nedo_metal.gpu.Gpu.create_buffer(pos_bytes)?)
             cap_pus.push_linear(nedo_metal.gpu.Gpu.create_buffer(pos_bytes)?)
-            let snap_cmds = Vec.new<nedo_metal.gpu_ffi.DispatchCmd>()
+            let snap_cmds = Vec.new<nedo_metal.gpu.DispatchCmd>()
             snap_cmds.push(nedo_metal.gpu.cmd_blit_copy(forces.b_grad, 0u64, cap_grads[it], 0u64, pos_bytes)?)
             snap_cmds.push(nedo_metal.gpu.cmd_blit_copy(b_pg, 0u64, cap_pgs[it], 0u64, pos_bytes)?)
             snap_cmds.push(nedo_metal.gpu.cmd_blit_copy(b_pu, 0u64, cap_pus[it], 0u64, pos_bytes)?)
-            nedo_metal.gpu.Gpu.submit_batch(snap_cmds.view_of(), true)?
+            nedo_metal.gpu.Gpu.submit_batch(snap_cmds.view_of())?
             cap_lss.push(nedo_metal.gpu.download_f32(b_ls, 0u64, 3u64)?)
 
             // Advance one real solver iteration to obtain next iteration's input state
             cmds.clear()
             net.encode_forward(forces.b_grad, b_pg, b_pu, b_ls, b_indices, b_degree, graph.max_deg.to_u32(), mut cmds)?
-            let cadd = nedo_metal.gpu.cmd_compute(net.p_vec_add, (nv * 3u64).to_u32(), 128u32)
+            let cadd = nedo_metal.gpu.cmd_compute(net.p_vec_add, (nv * 3u64).to_u32(), 128u32)?
             nedo_metal.gpu.cmd_bind(mut cadd, b_cand)?
             nedo_metal.gpu.cmd_bind(mut cadd, net.buf_update)?
             nedo_metal.gpu.cmd_bind(mut cadd, b_prop)?
@@ -237,7 +237,7 @@ pub fn run_bench_network(
                 nvt, vt_pairs.b_left, vt_pairs.b_right, nee, ee_pairs.b_left, ee_pairs.b_right,
                 b_acc, nedo_metal.two_layers.DAT_RADIUS, nedo_metal.two_layers.GAMMA, mut cmds,
             )?
-            let ccom = nedo_metal.gpu.cmd_compute(net.p_commit_iter, (nv * 3u64).to_u32(), 128u32)
+            let ccom = nedo_metal.gpu.cmd_compute(net.p_commit_iter, (nv * 3u64).to_u32(), 128u32)?
             nedo_metal.gpu.cmd_bind(mut ccom, b_cand)?
             nedo_metal.gpu.cmd_bind(mut ccom, b_acc)?
             nedo_metal.gpu.cmd_bind(mut ccom, net.buf_raw)?
@@ -245,7 +245,7 @@ pub fn run_bench_network(
             nedo_metal.gpu.cmd_bind(mut ccom, b_pu)?
             nedo_metal.gpu.cmd_push_u32(mut ccom, nv.to_u32())?
             cmds.push(move ccom)
-            nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
+            nedo_metal.gpu.Gpu.submit_batch(cmds.view_of())?
             let rfi = nedo_metal.gpu.download_u32(dat.b_refresh, 0u64, 1u64)?
             if rfi[0u64] != 0u32 {
                 let (nv2, ne2) = nedo_metal.two_layers.refresh_vt_ee_pairs(
@@ -261,7 +261,7 @@ pub fn run_bench_network(
     defer nedo_metal.gpu.Gpu.destroy_buffer(move b_ls_run)
 
     // Pre-build the 5-update replay command list over the real captured step-1 inputs!
-    let replay_cmds = Vec.new<nedo_metal.gpu_ffi.DispatchCmd>()
+    let replay_cmds = Vec.new<nedo_metal.gpu.DispatchCmd>()
     for it in 0u64..5u64 {
         net.encode_forward(
             cap_grads[it],
@@ -277,7 +277,7 @@ pub fn run_bench_network(
 
     // Warmup
     nedo_metal.gpu.upload_f32(b_ls_run, 0u64, cap_lss[0u64].view_of())?
-    nedo_metal.gpu.Gpu.submit_batch(replay_cmds.view_of(), true)?
+    nedo_metal.gpu.Gpu.submit_batch(replay_cmds.view_of())?
 
     let run_ms = Vec.with_capacity<f64>(runs)
     let sum_ms: f64 = 0.0
@@ -285,7 +285,7 @@ pub fn run_bench_network(
     for _ in 0u64..runs {
         nedo_metal.gpu.upload_f32(b_ls_run, 0u64, cap_lss[0u64].view_of())?
         let t0 = std.perf.now_ns()
-        nedo_metal.gpu.Gpu.submit_batch(replay_cmds.view_of(), true)?
+        nedo_metal.gpu.Gpu.submit_batch(replay_cmds.view_of())?
         let dt_ms = (std.perf.now_ns() - t0).to_f64() * 1.0e-6
         run_ms.push(dt_ms)
         sum_ms += dt_ms

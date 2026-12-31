@@ -45,6 +45,7 @@
     ]
   },
   "python_m3max_baseline_reference": {
+    "simulation_seconds": 282.06,
     "contact_refreshes": 10035,
     "cgal_frames_with_pairs": [0, 0, 28],
     "cgal_mean_body_pairs": 1.48,

@@ -524,7 +524,18 @@ priv fn run_parity_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
             0u8
         } catch {
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("parity hanging I/O ($path): $kind"); 1u8 }
-            _ => { std.sys.Stdio.eprintln("parity hanging failed"); 1u8 }
+            nedo_metal.safetensors.SafetensorsError.InvalidHeader { message } => { report_ckpt_error("parity hanging", nedo_metal.safetensors.SafetensorsError.InvalidHeader { message }); 1u8 }
+            nedo_metal.safetensors.SafetensorsError.InvalidTensor { name, message } => { report_ckpt_error("parity hanging", nedo_metal.safetensors.SafetensorsError.InvalidTensor { name, message }); 1u8 }
+            nedo_metal.safetensors.SafetensorsError.MissingTensor { name } => { report_ckpt_error("parity hanging", nedo_metal.safetensors.SafetensorsError.MissingTensor { name }); 1u8 }
+            nedo_metal.safetensors.SafetensorsError.UnexpectedCount { got, expected } => { report_ckpt_error("parity hanging", nedo_metal.safetensors.SafetensorsError.UnexpectedCount { got, expected }); 1u8 }
+            nedo_metal.safetensors.SafetensorsError.NonFiniteValue { name, index } => { report_ckpt_error("parity hanging", nedo_metal.safetensors.SafetensorsError.NonFiniteValue { name, index }); 1u8 }
+            nedo_metal.gpu.GpuError.InitFailed { message } => { report_gpu_error("parity hanging", nedo_metal.gpu.GpuError.InitFailed { message }); 1u8 }
+            nedo_metal.gpu.GpuError.CompileFailed { message } => { report_gpu_error("parity hanging", nedo_metal.gpu.GpuError.CompileFailed { message }); 1u8 }
+            nedo_metal.gpu.GpuError.PipelineFailed { message } => { report_gpu_error("parity hanging", nedo_metal.gpu.GpuError.PipelineFailed { message }); 1u8 }
+            nedo_metal.gpu.GpuError.AllocFailed { size_bytes } => { report_gpu_error("parity hanging", nedo_metal.gpu.GpuError.AllocFailed { size_bytes }); 1u8 }
+            nedo_metal.gpu.GpuError.TransferFailed { code, message } => { report_gpu_error("parity hanging", nedo_metal.gpu.GpuError.TransferFailed { code, message }); 1u8 }
+            nedo_metal.gpu.GpuError.InvalidCommand { message } => { report_gpu_error("parity hanging", nedo_metal.gpu.GpuError.InvalidCommand { message }); 1u8 }
+            nedo_metal.gpu.GpuError.SubmitFailed { code, message } => { report_gpu_error("parity hanging", nedo_metal.gpu.GpuError.SubmitFailed { code, message }); 1u8 }
         }
     } else if sub == "fp32-net" {
         try {
@@ -574,9 +585,9 @@ priv fn run_parity_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
             let b_deg = nedo_metal.gpu.create_buffer_i32(degree.view_of())?
             defer nedo_metal.gpu.Gpu.destroy_buffer(move b_deg)
 
-            let cmds = Vec.new<nedo_metal.gpu_ffi.DispatchCmd>()
+            let cmds = Vec.new<nedo_metal.gpu.DispatchCmd>()
             net.encode_forward(b_g, b_pg, b_pu, b_ls, b_pin, b_idx, b_deg, max_deg.to_u32(), mut cmds)?
-            nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
+            nedo_metal.gpu.Gpu.submit_batch(cmds.view_of())?
 
             let upd_out = nedo_metal.gpu.download_f32(net.buf_update, 0u64, nv * 3u64)?
             let ls_out = nedo_metal.gpu.download_f32(b_ls, 0u64, 3u64)?
@@ -587,7 +598,23 @@ priv fn run_parity_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
             0u8
         } catch {
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("parity fp32-net I/O ($path): $kind"); 1u8 }
-            _ => { std.sys.Stdio.eprintln("parity fp32-net failed"); 1u8 }
+            nedo_metal.npy_npz.DataError.InvalidNpy { message } => { report_data_error("parity fp32-net", nedo_metal.npy_npz.DataError.InvalidNpy { message }); 1u8 }
+            nedo_metal.npy_npz.DataError.InvalidZip { message } => { report_data_error("parity fp32-net", nedo_metal.npy_npz.DataError.InvalidZip { message }); 1u8 }
+            nedo_metal.npy_npz.DataError.MissingEntry { name } => { report_data_error("parity fp32-net", nedo_metal.npy_npz.DataError.MissingEntry { name }); 1u8 }
+            nedo_metal.npy_npz.DataError.DigestMismatch { file, expected, got } => { report_data_error("parity fp32-net", nedo_metal.npy_npz.DataError.DigestMismatch { file, expected, got }); 1u8 }
+            nedo_metal.npy_npz.DataError.FetchFailed { message } => { report_data_error("parity fp32-net", nedo_metal.npy_npz.DataError.FetchFailed { message }); 1u8 }
+            nedo_metal.safetensors.SafetensorsError.InvalidHeader { message } => { report_ckpt_error("parity fp32-net", nedo_metal.safetensors.SafetensorsError.InvalidHeader { message }); 1u8 }
+            nedo_metal.safetensors.SafetensorsError.InvalidTensor { name, message } => { report_ckpt_error("parity fp32-net", nedo_metal.safetensors.SafetensorsError.InvalidTensor { name, message }); 1u8 }
+            nedo_metal.safetensors.SafetensorsError.MissingTensor { name } => { report_ckpt_error("parity fp32-net", nedo_metal.safetensors.SafetensorsError.MissingTensor { name }); 1u8 }
+            nedo_metal.safetensors.SafetensorsError.UnexpectedCount { got, expected } => { report_ckpt_error("parity fp32-net", nedo_metal.safetensors.SafetensorsError.UnexpectedCount { got, expected }); 1u8 }
+            nedo_metal.safetensors.SafetensorsError.NonFiniteValue { name, index } => { report_ckpt_error("parity fp32-net", nedo_metal.safetensors.SafetensorsError.NonFiniteValue { name, index }); 1u8 }
+            nedo_metal.gpu.GpuError.InitFailed { message } => { report_gpu_error("parity fp32-net", nedo_metal.gpu.GpuError.InitFailed { message }); 1u8 }
+            nedo_metal.gpu.GpuError.CompileFailed { message } => { report_gpu_error("parity fp32-net", nedo_metal.gpu.GpuError.CompileFailed { message }); 1u8 }
+            nedo_metal.gpu.GpuError.PipelineFailed { message } => { report_gpu_error("parity fp32-net", nedo_metal.gpu.GpuError.PipelineFailed { message }); 1u8 }
+            nedo_metal.gpu.GpuError.AllocFailed { size_bytes } => { report_gpu_error("parity fp32-net", nedo_metal.gpu.GpuError.AllocFailed { size_bytes }); 1u8 }
+            nedo_metal.gpu.GpuError.TransferFailed { code, message } => { report_gpu_error("parity fp32-net", nedo_metal.gpu.GpuError.TransferFailed { code, message }); 1u8 }
+            nedo_metal.gpu.GpuError.InvalidCommand { message } => { report_gpu_error("parity fp32-net", nedo_metal.gpu.GpuError.InvalidCommand { message }); 1u8 }
+            nedo_metal.gpu.GpuError.SubmitFailed { code, message } => { report_gpu_error("parity fp32-net", nedo_metal.gpu.GpuError.SubmitFailed { code, message }); 1u8 }
         }
     } else if sub == "garment" {
         try {
@@ -627,9 +654,9 @@ priv fn run_parity_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
             let b_deg = nedo_metal.gpu.create_buffer_i32(degree.view_of())?
             defer nedo_metal.gpu.Gpu.destroy_buffer(move b_deg)
 
-            let cmds = Vec.new<nedo_metal.gpu_ffi.DispatchCmd>()
+            let cmds = Vec.new<nedo_metal.gpu.DispatchCmd>()
             net.encode_forward(b_g, b_pg, b_pu, b_ls, b_idx, b_deg, max_deg.to_u32(), mut cmds)?
-            nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
+            nedo_metal.gpu.Gpu.submit_batch(cmds.view_of())?
 
             let upd_out = nedo_metal.gpu.download_f32(net.buf_update, 0u64, nv * 3u64)?
             let ls_out = nedo_metal.gpu.download_f32(b_ls, 0u64, 3u64)?
@@ -638,7 +665,23 @@ priv fn run_parity_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
             0u8
         } catch {
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("parity garment I/O ($path): $kind"); 1u8 }
-            _ => { std.sys.Stdio.eprintln("parity garment failed"); 1u8 }
+            nedo_metal.npy_npz.DataError.InvalidNpy { message } => { report_data_error("parity garment", nedo_metal.npy_npz.DataError.InvalidNpy { message }); 1u8 }
+            nedo_metal.npy_npz.DataError.InvalidZip { message } => { report_data_error("parity garment", nedo_metal.npy_npz.DataError.InvalidZip { message }); 1u8 }
+            nedo_metal.npy_npz.DataError.MissingEntry { name } => { report_data_error("parity garment", nedo_metal.npy_npz.DataError.MissingEntry { name }); 1u8 }
+            nedo_metal.npy_npz.DataError.DigestMismatch { file, expected, got } => { report_data_error("parity garment", nedo_metal.npy_npz.DataError.DigestMismatch { file, expected, got }); 1u8 }
+            nedo_metal.npy_npz.DataError.FetchFailed { message } => { report_data_error("parity garment", nedo_metal.npy_npz.DataError.FetchFailed { message }); 1u8 }
+            nedo_metal.safetensors.SafetensorsError.InvalidHeader { message } => { report_ckpt_error("parity garment", nedo_metal.safetensors.SafetensorsError.InvalidHeader { message }); 1u8 }
+            nedo_metal.safetensors.SafetensorsError.InvalidTensor { name, message } => { report_ckpt_error("parity garment", nedo_metal.safetensors.SafetensorsError.InvalidTensor { name, message }); 1u8 }
+            nedo_metal.safetensors.SafetensorsError.MissingTensor { name } => { report_ckpt_error("parity garment", nedo_metal.safetensors.SafetensorsError.MissingTensor { name }); 1u8 }
+            nedo_metal.safetensors.SafetensorsError.UnexpectedCount { got, expected } => { report_ckpt_error("parity garment", nedo_metal.safetensors.SafetensorsError.UnexpectedCount { got, expected }); 1u8 }
+            nedo_metal.safetensors.SafetensorsError.NonFiniteValue { name, index } => { report_ckpt_error("parity garment", nedo_metal.safetensors.SafetensorsError.NonFiniteValue { name, index }); 1u8 }
+            nedo_metal.gpu.GpuError.InitFailed { message } => { report_gpu_error("parity garment", nedo_metal.gpu.GpuError.InitFailed { message }); 1u8 }
+            nedo_metal.gpu.GpuError.CompileFailed { message } => { report_gpu_error("parity garment", nedo_metal.gpu.GpuError.CompileFailed { message }); 1u8 }
+            nedo_metal.gpu.GpuError.PipelineFailed { message } => { report_gpu_error("parity garment", nedo_metal.gpu.GpuError.PipelineFailed { message }); 1u8 }
+            nedo_metal.gpu.GpuError.AllocFailed { size_bytes } => { report_gpu_error("parity garment", nedo_metal.gpu.GpuError.AllocFailed { size_bytes }); 1u8 }
+            nedo_metal.gpu.GpuError.TransferFailed { code, message } => { report_gpu_error("parity garment", nedo_metal.gpu.GpuError.TransferFailed { code, message }); 1u8 }
+            nedo_metal.gpu.GpuError.InvalidCommand { message } => { report_gpu_error("parity garment", nedo_metal.gpu.GpuError.InvalidCommand { message }); 1u8 }
+            nedo_metal.gpu.GpuError.SubmitFailed { code, message } => { report_gpu_error("parity garment", nedo_metal.gpu.GpuError.SubmitFailed { code, message }); 1u8 }
         }
     } else if sub == "body-query" {
         try {
@@ -681,7 +724,18 @@ priv fn run_parity_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
             0u8
         } catch {
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("parity body-query I/O ($path): $kind"); 1u8 }
-            _ => { std.sys.Stdio.eprintln("parity body-query failed"); 1u8 }
+            nedo_metal.npy_npz.DataError.InvalidNpy { message } => { report_data_error("parity body-query", nedo_metal.npy_npz.DataError.InvalidNpy { message }); 1u8 }
+            nedo_metal.npy_npz.DataError.InvalidZip { message } => { report_data_error("parity body-query", nedo_metal.npy_npz.DataError.InvalidZip { message }); 1u8 }
+            nedo_metal.npy_npz.DataError.MissingEntry { name } => { report_data_error("parity body-query", nedo_metal.npy_npz.DataError.MissingEntry { name }); 1u8 }
+            nedo_metal.npy_npz.DataError.DigestMismatch { file, expected, got } => { report_data_error("parity body-query", nedo_metal.npy_npz.DataError.DigestMismatch { file, expected, got }); 1u8 }
+            nedo_metal.npy_npz.DataError.FetchFailed { message } => { report_data_error("parity body-query", nedo_metal.npy_npz.DataError.FetchFailed { message }); 1u8 }
+            nedo_metal.gpu.GpuError.InitFailed { message } => { report_gpu_error("parity body-query", nedo_metal.gpu.GpuError.InitFailed { message }); 1u8 }
+            nedo_metal.gpu.GpuError.CompileFailed { message } => { report_gpu_error("parity body-query", nedo_metal.gpu.GpuError.CompileFailed { message }); 1u8 }
+            nedo_metal.gpu.GpuError.PipelineFailed { message } => { report_gpu_error("parity body-query", nedo_metal.gpu.GpuError.PipelineFailed { message }); 1u8 }
+            nedo_metal.gpu.GpuError.AllocFailed { size_bytes } => { report_gpu_error("parity body-query", nedo_metal.gpu.GpuError.AllocFailed { size_bytes }); 1u8 }
+            nedo_metal.gpu.GpuError.TransferFailed { code, message } => { report_gpu_error("parity body-query", nedo_metal.gpu.GpuError.TransferFailed { code, message }); 1u8 }
+            nedo_metal.gpu.GpuError.InvalidCommand { message } => { report_gpu_error("parity body-query", nedo_metal.gpu.GpuError.InvalidCommand { message }); 1u8 }
+            nedo_metal.gpu.GpuError.SubmitFailed { code, message } => { report_gpu_error("parity body-query", nedo_metal.gpu.GpuError.SubmitFailed { code, message }); 1u8 }
         }
     } else if sub == "cloth-pairs" {
         try {
@@ -723,7 +777,18 @@ priv fn run_parity_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
             0u8
         } catch {
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("parity cloth-pairs I/O ($path): $kind"); 1u8 }
-            _ => { std.sys.Stdio.eprintln("parity cloth-pairs failed"); 1u8 }
+            nedo_metal.npy_npz.DataError.InvalidNpy { message } => { report_data_error("parity cloth-pairs", nedo_metal.npy_npz.DataError.InvalidNpy { message }); 1u8 }
+            nedo_metal.npy_npz.DataError.InvalidZip { message } => { report_data_error("parity cloth-pairs", nedo_metal.npy_npz.DataError.InvalidZip { message }); 1u8 }
+            nedo_metal.npy_npz.DataError.MissingEntry { name } => { report_data_error("parity cloth-pairs", nedo_metal.npy_npz.DataError.MissingEntry { name }); 1u8 }
+            nedo_metal.npy_npz.DataError.DigestMismatch { file, expected, got } => { report_data_error("parity cloth-pairs", nedo_metal.npy_npz.DataError.DigestMismatch { file, expected, got }); 1u8 }
+            nedo_metal.npy_npz.DataError.FetchFailed { message } => { report_data_error("parity cloth-pairs", nedo_metal.npy_npz.DataError.FetchFailed { message }); 1u8 }
+            nedo_metal.gpu.GpuError.InitFailed { message } => { report_gpu_error("parity cloth-pairs", nedo_metal.gpu.GpuError.InitFailed { message }); 1u8 }
+            nedo_metal.gpu.GpuError.CompileFailed { message } => { report_gpu_error("parity cloth-pairs", nedo_metal.gpu.GpuError.CompileFailed { message }); 1u8 }
+            nedo_metal.gpu.GpuError.PipelineFailed { message } => { report_gpu_error("parity cloth-pairs", nedo_metal.gpu.GpuError.PipelineFailed { message }); 1u8 }
+            nedo_metal.gpu.GpuError.AllocFailed { size_bytes } => { report_gpu_error("parity cloth-pairs", nedo_metal.gpu.GpuError.AllocFailed { size_bytes }); 1u8 }
+            nedo_metal.gpu.GpuError.TransferFailed { code, message } => { report_gpu_error("parity cloth-pairs", nedo_metal.gpu.GpuError.TransferFailed { code, message }); 1u8 }
+            nedo_metal.gpu.GpuError.InvalidCommand { message } => { report_gpu_error("parity cloth-pairs", nedo_metal.gpu.GpuError.InvalidCommand { message }); 1u8 }
+            nedo_metal.gpu.GpuError.SubmitFailed { code, message } => { report_gpu_error("parity cloth-pairs", nedo_metal.gpu.GpuError.SubmitFailed { code, message }); 1u8 }
         }
     } else if sub == "resident-dat" {
         try {
@@ -779,12 +844,12 @@ priv fn run_parity_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
             let beb = if nee > 0u64 { nedo_metal.gpu.create_buffer_i32(eb.view_of())? } else { nedo_metal.gpu.Gpu.create_buffer(16u64)? }
             defer nedo_metal.gpu.Gpu.destroy_buffer(move beb)
 
-            let cmds = Vec.new<nedo_metal.gpu_ffi.DispatchCmd>()
+            let cmds = Vec.new<nedo_metal.gpu.DispatchCmd>()
             dat.encode_project(
                 bx, by, br, bf, be, nvt, bva, bvb, nee, bea, beb, bout,
                 nedo_metal.two_layers.DAT_RADIUS, nedo_metal.two_layers.GAMMA, mut cmds,
             )?
-            nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
+            nedo_metal.gpu.Gpu.submit_batch(cmds.view_of())?
 
             let fracs = nedo_metal.gpu.download_f32(dat.b_minimum, 0u64, nv)?
             let out_p = nedo_metal.gpu.download_f32(bout, 0u64, nv * 3u64)?
@@ -795,7 +860,18 @@ priv fn run_parity_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
             0u8
         } catch {
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("parity resident-dat I/O ($path): $kind"); 1u8 }
-            _ => { std.sys.Stdio.eprintln("parity resident-dat failed"); 1u8 }
+            nedo_metal.npy_npz.DataError.InvalidNpy { message } => { report_data_error("parity resident-dat", nedo_metal.npy_npz.DataError.InvalidNpy { message }); 1u8 }
+            nedo_metal.npy_npz.DataError.InvalidZip { message } => { report_data_error("parity resident-dat", nedo_metal.npy_npz.DataError.InvalidZip { message }); 1u8 }
+            nedo_metal.npy_npz.DataError.MissingEntry { name } => { report_data_error("parity resident-dat", nedo_metal.npy_npz.DataError.MissingEntry { name }); 1u8 }
+            nedo_metal.npy_npz.DataError.DigestMismatch { file, expected, got } => { report_data_error("parity resident-dat", nedo_metal.npy_npz.DataError.DigestMismatch { file, expected, got }); 1u8 }
+            nedo_metal.npy_npz.DataError.FetchFailed { message } => { report_data_error("parity resident-dat", nedo_metal.npy_npz.DataError.FetchFailed { message }); 1u8 }
+            nedo_metal.gpu.GpuError.InitFailed { message } => { report_gpu_error("parity resident-dat", nedo_metal.gpu.GpuError.InitFailed { message }); 1u8 }
+            nedo_metal.gpu.GpuError.CompileFailed { message } => { report_gpu_error("parity resident-dat", nedo_metal.gpu.GpuError.CompileFailed { message }); 1u8 }
+            nedo_metal.gpu.GpuError.PipelineFailed { message } => { report_gpu_error("parity resident-dat", nedo_metal.gpu.GpuError.PipelineFailed { message }); 1u8 }
+            nedo_metal.gpu.GpuError.AllocFailed { size_bytes } => { report_gpu_error("parity resident-dat", nedo_metal.gpu.GpuError.AllocFailed { size_bytes }); 1u8 }
+            nedo_metal.gpu.GpuError.TransferFailed { code, message } => { report_gpu_error("parity resident-dat", nedo_metal.gpu.GpuError.TransferFailed { code, message }); 1u8 }
+            nedo_metal.gpu.GpuError.InvalidCommand { message } => { report_gpu_error("parity resident-dat", nedo_metal.gpu.GpuError.InvalidCommand { message }); 1u8 }
+            nedo_metal.gpu.GpuError.SubmitFailed { code, message } => { report_gpu_error("parity resident-dat", nedo_metal.gpu.GpuError.SubmitFailed { code, message }); 1u8 }
         }
     } else {
         std.sys.Stdio.eprintln("unknown parity target: $sub")

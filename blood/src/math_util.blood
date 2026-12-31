@@ -253,10 +253,6 @@ pub fn compute_rest_geometry(
         dm_inv.push(dm00 * inv_det)
 
         area.push(dbl_area * 0.5f32)
-        let m_contrib = density * dbl_area / 6.0f32
-        mass[i0.to_u64()] += m_contrib
-        mass[i1.to_u64()] += m_contrib
-        mass[i2.to_u64()] += m_contrib
 
         let triples = [(i0, i1, i2), (i1, i2, i0), (i2, i0, i1)]
         for tri in triples {
@@ -271,6 +267,15 @@ pub fn compute_rest_geometry(
                 tips.push(tri.2)
                 adj_tips.insert(k, move tips)
             }
+        }
+    }
+
+    // Accumulate vertex masses in corner-major order (all corner 0, then 1, then 2)
+    // matching `for corner in faces.T: np.add.at(mass, corner, density * double_area / 6)`.
+    for c in 0u64..3u64 {
+        for f in 0u64..num_faces {
+            let v_idx = faces[3u64 * f + c].to_u64()
+            mass[v_idx] += density * (area[f] * 2.0f32) / 6.0f32
         }
     }
 

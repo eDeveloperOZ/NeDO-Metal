@@ -58,8 +58,8 @@ test "metal_and_cpu_stretching_and_bending_gradients_match_finite_differences" {
         defer nedo_metal.gpu.Gpu.destroy_buffer(move b_grad)
 
         // 1. Metal stretch-only gradient (zero bend weights)
-        let cmds = Vec.new<nedo_metal.gpu_ffi.DispatchCmd>()
-        let ce_s = nedo_metal.gpu.cmd_compute(p_elastic, erows.to_u32(), 128u32)
+        let cmds = Vec.new<nedo_metal.gpu.DispatchCmd>()
+        let ce_s = nedo_metal.gpu.cmd_compute(p_elastic, erows.to_u32(), 128u32)?
         nedo_metal.gpu.cmd_bind(mut ce_s, b_x)?
         nedo_metal.gpu.cmd_bind(mut ce_s, b_faces)?
         nedo_metal.gpu.cmd_bind(mut ce_s, b_hinges)?
@@ -74,7 +74,7 @@ test "metal_and_cpu_stretching_and_bending_gradients_match_finite_differences" {
         nedo_metal.gpu.cmd_push_f32(mut ce_s, nedo_metal.hanging_cloth.HANGING_SLOPE)?
         cmds.push(move ce_s)
 
-        let cg_s = nedo_metal.gpu.cmd_compute(p_gather, nv.to_u32(), 128u32)
+        let cg_s = nedo_metal.gpu.cmd_compute(p_gather, nv.to_u32(), 128u32)?
         nedo_metal.gpu.cmd_bind(mut cg_s, b_zero_base)?
         nedo_metal.gpu.cmd_bind(mut cg_s, b_terms)?
         nedo_metal.gpu.cmd_bind(mut cg_s, b_offsets)?
@@ -82,12 +82,12 @@ test "metal_and_cpu_stretching_and_bending_gradients_match_finite_differences" {
         nedo_metal.gpu.cmd_bind(mut cg_s, b_grad)?
         nedo_metal.gpu.cmd_push_i32(mut cg_s, nv.to_i32())?
         cmds.push(move cg_s)
-        nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
+        nedo_metal.gpu.Gpu.submit_batch(cmds.view_of())?
         let metal_stretch = nedo_metal.gpu.download_f32(b_grad, 0u64, nv * 3u64)?
 
         // 2. Metal bend-only gradient (zero mu/bulk)
         cmds.clear()
-        let ce_b = nedo_metal.gpu.cmd_compute(p_elastic, erows.to_u32(), 128u32)
+        let ce_b = nedo_metal.gpu.cmd_compute(p_elastic, erows.to_u32(), 128u32)?
         nedo_metal.gpu.cmd_bind(mut ce_b, b_x)?
         nedo_metal.gpu.cmd_bind(mut ce_b, b_faces)?
         nedo_metal.gpu.cmd_bind(mut ce_b, b_hinges)?
@@ -102,7 +102,7 @@ test "metal_and_cpu_stretching_and_bending_gradients_match_finite_differences" {
         nedo_metal.gpu.cmd_push_f32(mut ce_b, 0.0f32)?
         cmds.push(move ce_b)
 
-        let cg_b = nedo_metal.gpu.cmd_compute(p_gather, nv.to_u32(), 128u32)
+        let cg_b = nedo_metal.gpu.cmd_compute(p_gather, nv.to_u32(), 128u32)?
         nedo_metal.gpu.cmd_bind(mut cg_b, b_zero_base)?
         nedo_metal.gpu.cmd_bind(mut cg_b, b_terms)?
         nedo_metal.gpu.cmd_bind(mut cg_b, b_offsets)?
@@ -110,7 +110,7 @@ test "metal_and_cpu_stretching_and_bending_gradients_match_finite_differences" {
         nedo_metal.gpu.cmd_bind(mut cg_b, b_grad)?
         nedo_metal.gpu.cmd_push_i32(mut cg_b, nv.to_i32())?
         cmds.push(move cg_b)
-        nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
+        nedo_metal.gpu.Gpu.submit_batch(cmds.view_of())?
         let metal_bend = nedo_metal.gpu.download_f32(b_grad, 0u64, nv * 3u64)?
 
         let cpu_stretch = nedo_metal.hanging_cloth.stretching_gradient(x.view_of(), cloth)
@@ -162,9 +162,9 @@ test "fake_gpu_network_dispatch_orchestration" {
             let b_deg = nedo_metal.gpu.Gpu.create_buffer(9u64 * 4u64)?
             defer nedo_metal.gpu.Gpu.destroy_buffer(move b_deg)
 
-            let cmds = Vec.new<nedo_metal.gpu_ffi.DispatchCmd>()
+            let cmds = Vec.new<nedo_metal.gpu.DispatchCmd>()
             net.encode_forward(b_grad, b_pg, b_pu, b_ls, b_pin, b_idx, b_deg, 8u32, mut cmds)?
-            nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
+            nedo_metal.gpu.Gpu.submit_batch(cmds.view_of())?
 
             let st = nedo_metal.gpu.FakeGpuInspect.stats()
             assert st.batches_submitted == 1u64

@@ -226,9 +226,9 @@ pub fn MetalClothPairs.destroy(move mp: MetalClothPairs) needs { nedo_metal.gpu.
 pub fn MetalClothPairs.encode_refit(
     mp: MetalClothPairs,
     x_buf: nedo_metal.gpu.GpuBuf,
-    mut cmds: Vec<nedo_metal.gpu_ffi.DispatchCmd>,
+    mut cmds: Vec<nedo_metal.gpu.DispatchCmd>,
 ) fails { nedo_metal.gpu.GpuError } {
-    let cl = nedo_metal.gpu.cmd_compute(mp.p_init_leaves, mp.leaves.to_u32(), 128u32)
+    let cl = nedo_metal.gpu.cmd_compute(mp.p_init_leaves, mp.leaves.to_u32(), 128u32)?
     nedo_metal.gpu.cmd_bind(mut cl, x_buf)?
     nedo_metal.gpu.cmd_bind(mut cl, mp.b_ids)?
     nedo_metal.gpu.cmd_bind(mut cl, mp.b_order)?
@@ -245,7 +245,7 @@ pub fn MetalClothPairs.encode_refit(
             mp.p_reduce_level,
             level.to_u32(),
             if level >= 128u64 { 128u32 } else { level.to_u32() },
-        )
+        )?
         nedo_metal.gpu.cmd_bind(mut cr, mp.b_lo)?
         nedo_metal.gpu.cmd_bind(mut cr, mp.b_hi)?
         nedo_metal.gpu.cmd_push_i32(mut cr, level.to_i32())?
@@ -258,12 +258,12 @@ pub fn MetalClothPairs.encode_query_and_scan(
     mp: MetalClothPairs,
     x_buf: nedo_metal.gpu.GpuBuf,
     radius: f32,
-    mut cmds: Vec<nedo_metal.gpu_ffi.DispatchCmd>,
+    mut cmds: Vec<nedo_metal.gpu.DispatchCmd>,
 ) fails { nedo_metal.gpu.GpuError } {
     let n_q = mp.n_queries.to_u32()
     let num_blocks = div_ceil_u32(n_q, 256u32)
 
-    let cp = nedo_metal.gpu.cmd_compute(mp.p_pairs, n_q, 64u32)
+    let cp = nedo_metal.gpu.cmd_compute(mp.p_pairs, n_q, 64u32)?
     nedo_metal.gpu.cmd_bind(mut cp, x_buf)?
     nedo_metal.gpu.cmd_bind(mut cp, mp.b_ids)?
     nedo_metal.gpu.cmd_bind(mut cp, mp.b_order)?
@@ -281,7 +281,7 @@ pub fn MetalClothPairs.encode_query_and_scan(
     nedo_metal.gpu.cmd_push_f32(mut cp, radius)?
     cmds.push(move cp)
 
-    let cs1 = nedo_metal.gpu.cmd_compute_2d(mp.p_scan_blocks, num_blocks, 1u32, 256u32, 1u32, true)
+    let cs1 = nedo_metal.gpu.cmd_compute_2d(mp.p_scan_blocks, num_blocks, 1u32, 256u32, 1u32, true)?
     nedo_metal.gpu.cmd_bind(mut cs1, mp.b_counts)?
     nedo_metal.gpu.cmd_bind(mut cs1, mp.b_offsets)?
     nedo_metal.gpu.cmd_bind(mut cs1, mp.b_block_totals)?
@@ -290,7 +290,7 @@ pub fn MetalClothPairs.encode_query_and_scan(
     nedo_metal.gpu.cmd_push_u32(mut cs1, num_blocks)?
     cmds.push(move cs1)
 
-    let cs2 = nedo_metal.gpu.cmd_compute_2d(mp.p_scan_totals, 1u32, 1u32, 1u32, 1u32, true)
+    let cs2 = nedo_metal.gpu.cmd_compute_2d(mp.p_scan_totals, 1u32, 1u32, 1u32, 1u32, true)?
     nedo_metal.gpu.cmd_bind(mut cs2, mp.b_block_totals)?
     nedo_metal.gpu.cmd_bind(mut cs2, mp.b_block_maxs)?
     nedo_metal.gpu.cmd_bind(mut cs2, mp.b_summary)?
@@ -298,7 +298,7 @@ pub fn MetalClothPairs.encode_query_and_scan(
     nedo_metal.gpu.cmd_push_u32(mut cs2, num_blocks)?
     cmds.push(move cs2)
 
-    let cs3 = nedo_metal.gpu.cmd_compute_2d(mp.p_scan_add, num_blocks, 1u32, 256u32, 1u32, true)
+    let cs3 = nedo_metal.gpu.cmd_compute_2d(mp.p_scan_add, num_blocks, 1u32, 256u32, 1u32, true)?
     nedo_metal.gpu.cmd_bind(mut cs3, mp.b_offsets)?
     nedo_metal.gpu.cmd_bind(mut cs3, mp.b_block_totals)?
     nedo_metal.gpu.cmd_push_u32(mut cs3, n_q)?
@@ -331,9 +331,9 @@ pub fn MetalClothPairs.ensure_pair_capacity(mut mp: MetalClothPairs, total_pairs
 
 pub fn MetalClothPairs.encode_pack(
     mp: MetalClothPairs,
-    mut cmds: Vec<nedo_metal.gpu_ffi.DispatchCmd>,
+    mut cmds: Vec<nedo_metal.gpu.DispatchCmd>,
 ) fails { nedo_metal.gpu.GpuError } {
-    let cpack = nedo_metal.gpu.cmd_compute(mp.p_pack, mp.n_queries.to_u32(), 128u32)
+    let cpack = nedo_metal.gpu.cmd_compute(mp.p_pack, mp.n_queries.to_u32(), 128u32)?
     nedo_metal.gpu.cmd_bind(mut cpack, mp.b_counts)?
     nedo_metal.gpu.cmd_bind(mut cpack, mp.b_offsets)?
     nedo_metal.gpu.cmd_bind(mut cpack, mp.b_hits)?
@@ -349,12 +349,12 @@ pub fn MetalClothPairs.search(
     x_buf: nedo_metal.gpu.GpuBuf,
     radius: f32,
 ) -> u64 needs { nedo_metal.gpu.Gpu } fails { nedo_metal.gpu.GpuError } {
-    let cmds = Vec.new<nedo_metal.gpu_ffi.DispatchCmd>()
+    let cmds = Vec.new<nedo_metal.gpu.DispatchCmd>()
     mp.encode_refit(x_buf, mut cmds)?
     let total_pairs: u64 = 0u64
     loop () {
         mp.encode_query_and_scan(x_buf, radius, mut cmds)?
-        nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
+        nedo_metal.gpu.Gpu.submit_batch(cmds.view_of())?
         cmds.clear()
 
         let sum = nedo_metal.gpu.download_i32(mp.b_summary, 0u64, 2u64)?
@@ -373,7 +373,7 @@ pub fn MetalClothPairs.search(
     }
     mp.ensure_pair_capacity(total_pairs)?
     mp.encode_pack(mut cmds)?
-    nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
+    nedo_metal.gpu.Gpu.submit_batch(cmds.view_of())?
     total_pairs
 }
 
@@ -389,12 +389,12 @@ pub fn refresh_vt_ee_pairs(
     radius: f32,
     mut forces: MetalDeviceForces,
 ) -> (u64, u64) needs { nedo_metal.gpu.Gpu } fails { nedo_metal.gpu.GpuError } {
-    let cmds = Vec.new<nedo_metal.gpu_ffi.DispatchCmd>()
+    let cmds = Vec.new<nedo_metal.gpu.DispatchCmd>()
     vt.encode_refit(x_buf, mut cmds)?
     vt.encode_query_and_scan(x_buf, radius, mut cmds)?
     ee.encode_refit(x_buf, mut cmds)?
     ee.encode_query_and_scan(x_buf, radius, mut cmds)?
-    nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
+    nedo_metal.gpu.Gpu.submit_batch(cmds.view_of())?
 
     let vt_sum = nedo_metal.gpu.download_i32(vt.b_summary, 0u64, 2u64)?
     let ee_sum = nedo_metal.gpu.download_i32(ee.b_summary, 0u64, 2u64)?
@@ -415,7 +415,7 @@ pub fn refresh_vt_ee_pairs(
             ee.grow_hits(ee_max)?
             ee.encode_query_and_scan(x_buf, radius, mut cmds)?
         }
-        nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
+        nedo_metal.gpu.Gpu.submit_batch(cmds.view_of())?
         if redo_vt {
             let s = nedo_metal.gpu.download_i32(vt.b_summary, 0u64, 2u64)?
             nvt = s[0u64].to_u64()
@@ -442,7 +442,7 @@ pub fn refresh_vt_ee_pairs(
         ee.encode_pack(mut cmds)?
     }
     cmds.push(nedo_metal.gpu.cmd_blit_copy(x_buf, 0u64, b_ref, 0u64, pos_bytes)?)
-    nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
+    nedo_metal.gpu.Gpu.submit_batch(cmds.view_of())?
     (nvt, nee)
 }
 
@@ -544,9 +544,9 @@ pub fn MetalResidentDat.encode_project(
     out_pos_buf: nedo_metal.gpu.GpuBuf,
     radius: f32,
     gamma: f32,
-    mut cmds: Vec<nedo_metal.gpu_ffi.DispatchCmd>,
+    mut cmds: Vec<nedo_metal.gpu.DispatchCmd>,
 ) fails { nedo_metal.gpu.GpuError } {
-    let cfill = nedo_metal.gpu.cmd_compute(dat.p_fill_u32, dat.nv.to_u32(), 128u32)
+    let cfill = nedo_metal.gpu.cmd_compute(dat.p_fill_u32, dat.nv.to_u32(), 128u32)?
     nedo_metal.gpu.cmd_bind(mut cfill, dat.b_minimum)?
     nedo_metal.gpu.cmd_push_u32(mut cfill, dat.nv.to_u32())?
     nedo_metal.gpu.cmd_push_u32(mut cfill, 0x3F800000u32)?
@@ -557,7 +557,7 @@ pub fn MetalResidentDat.encode_project(
     let pair_count = vt_count + ee_count
     if pair_count > 0u64 {
         let nbox = (dat.nv + dat.nf + dat.ne).to_u32()
-        let cb = nedo_metal.gpu.cmd_compute(dat.p_boxes, nbox, 128u32)
+        let cb = nedo_metal.gpu.cmd_compute(dat.p_boxes, nbox, 128u32)?
         nedo_metal.gpu.cmd_bind(mut cb, current_buf)?
         nedo_metal.gpu.cmd_bind(mut cb, proposed_buf)?
         nedo_metal.gpu.cmd_bind(mut cb, faces_buf)?
@@ -568,7 +568,7 @@ pub fn MetalResidentDat.encode_project(
         nedo_metal.gpu.cmd_push_i32(mut cb, dat.ne.to_i32())?
         cmds.push(move cb)
 
-        let cc = nedo_metal.gpu.cmd_compute(dat.p_clip, pair_count.to_u32(), 128u32)
+        let cc = nedo_metal.gpu.cmd_compute(dat.p_clip, pair_count.to_u32(), 128u32)?
         nedo_metal.gpu.cmd_bind(mut cc, current_buf)?
         nedo_metal.gpu.cmd_bind(mut cc, proposed_buf)?
         nedo_metal.gpu.cmd_bind(mut cc, faces_buf)?
@@ -587,7 +587,7 @@ pub fn MetalResidentDat.encode_project(
         cmds.push(move cc)
     }
 
-    let ca = nedo_metal.gpu.cmd_compute(dat.p_apply, dat.nv.to_u32(), 128u32)
+    let ca = nedo_metal.gpu.cmd_compute(dat.p_apply, dat.nv.to_u32(), 128u32)?
     nedo_metal.gpu.cmd_bind(mut ca, current_buf)?
     nedo_metal.gpu.cmd_bind(mut ca, proposed_buf)?
     nedo_metal.gpu.cmd_bind(mut ca, ref_buf)?
@@ -811,12 +811,12 @@ pub fn MetalDeviceForces.encode_evaluate(
     ee_count: u64,
     ee_a: nedo_metal.gpu.GpuBuf,
     ee_b: nedo_metal.gpu.GpuBuf,
-    mut cmds: Vec<nedo_metal.gpu_ffi.DispatchCmd>,
+    mut cmds: Vec<nedo_metal.gpu.DispatchCmd>,
 ) fails { nedo_metal.gpu.GpuError } {
     let nv32 = df.nv.to_u32()
     let rows = vt_count + ee_count
 
-    let cv = nedo_metal.gpu.cmd_compute(df.p_vertex, nv32, 128u32)
+    let cv = nedo_metal.gpu.cmd_compute(df.p_vertex, nv32, 128u32)?
     nedo_metal.gpu.cmd_bind(mut cv, x_buf)?
     nedo_metal.gpu.cmd_bind(mut cv, inertial_buf)?
     nedo_metal.gpu.cmd_bind(mut cv, prev_buf)?
@@ -828,7 +828,7 @@ pub fn MetalDeviceForces.encode_evaluate(
     nedo_metal.gpu.cmd_push_i32(mut cv, df.nv.to_i32())?
     cmds.push(move cv)
 
-    let ce = nedo_metal.gpu.cmd_compute(df.p_elastic, df.elastic_rows.to_u32(), 128u32)
+    let ce = nedo_metal.gpu.cmd_compute(df.p_elastic, df.elastic_rows.to_u32(), 128u32)?
     nedo_metal.gpu.cmd_bind(mut ce, x_buf)?
     nedo_metal.gpu.cmd_bind(mut ce, df.b_faces)?
     nedo_metal.gpu.cmd_bind(mut ce, df.b_hinges)?
@@ -843,7 +843,7 @@ pub fn MetalDeviceForces.encode_evaluate(
     nedo_metal.gpu.cmd_push_f32(mut ce, GARMENT_SLOPE)?
     cmds.push(move ce)
 
-    let cg = nedo_metal.gpu.cmd_compute(df.p_gather, nv32, 128u32)
+    let cg = nedo_metal.gpu.cmd_compute(df.p_gather, nv32, 128u32)?
     nedo_metal.gpu.cmd_bind(mut cg, df.b_base)?
     nedo_metal.gpu.cmd_bind(mut cg, df.b_terms)?
     nedo_metal.gpu.cmd_bind(mut cg, df.b_offsets)?
@@ -858,7 +858,7 @@ pub fn MetalDeviceForces.encode_evaluate(
 
     if rows > 0u64 {
         cmds.push(nedo_metal.gpu.cmd_blit_fill(df.b_head, 0u64, df.nv * 4u64, 0u8)?)
-        let cp = nedo_metal.gpu.cmd_compute(df.p_pairs, rows.to_u32(), 128u32)
+        let cp = nedo_metal.gpu.cmd_compute(df.p_pairs, rows.to_u32(), 128u32)?
         nedo_metal.gpu.cmd_bind(mut cp, x_buf)?
         nedo_metal.gpu.cmd_bind(mut cp, prev_buf)?
         nedo_metal.gpu.cmd_bind(mut cp, df.b_faces)?
@@ -874,7 +874,7 @@ pub fn MetalDeviceForces.encode_evaluate(
         nedo_metal.gpu.cmd_push_i32(mut cp, ee_count.to_i32())?
         cmds.push(move cp)
 
-        let ca = nedo_metal.gpu.cmd_compute(df.p_accum, nv32, 128u32)
+        let ca = nedo_metal.gpu.cmd_compute(df.p_accum, nv32, 128u32)?
         nedo_metal.gpu.cmd_bind(mut ca, df.b_el_out)?
         nedo_metal.gpu.cmd_bind(mut ca, df.b_head)?
         nedo_metal.gpu.cmd_bind(mut ca, df.b_links)?
@@ -957,45 +957,12 @@ pub fn run_two_layers_rollout(
     let nf = scene.num_faces
     let pos_bytes = nv * 3u64 * 4u64
 
-    // Reject existing output_dir by default (matching Python's `mkdir(exist_ok=False)`).
-    let pos_header_len: u64 = 0u64
-    let saved_steps = Vec.new<i64>()
-    let saved_frame_count: u64 = 0u64
-
-    let pos_fd_opt: Option<std.os.Fd> = if output_dir is .Some(odir) {
+    // Fail fast if output_dir exists and --overwrite was not requested, BEFORE touching disk or GPU.
+    if output_dir is .Some(odir) {
         if !overwrite && (std.sys.Fs.exists(odir) ?? false) {
             fail RolloutError.OutputExists { path: odir.clone() }
         }
-        std.sys.Fs.make_dir_all(odir)?
-
-        // Precompute exact saved step schedule: 0, 10, 20, ..., steps (deduplicated).
-        let s: u64 = 0u64
-        while s <= steps {
-            saved_steps.push(s.to_i64())
-            s += 10u64
-        }
-        if saved_steps[saved_steps.len() - 1u64].to_u64() != steps {
-            saved_steps.push(steps.to_i64())
-        }
-        let steps_npy = nedo_metal.npy_npz.encode_npy_i64([saved_steps.len()], saved_steps.view_of())
-        std.sys.Fs.write(std.path.join(odir, "steps.npy"), steps_npy)?
-
-        // Preallocate positions.npy on disk and write header + frame 0 immediately.
-        let hdr = nedo_metal.npy_npz.encode_npy_f32_header([saved_steps.len(), nv, 3u64])
-        pos_header_len = hdr.len()
-        let total_pos_bytes = pos_header_len + saved_steps.len() * pos_bytes
-        let fd = std.sys.Fs.open(std.path.join(odir, "positions.npy"), std.sys.OpenHow.Truncate)?
-        errdefer std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.truncate(fd, total_pos_bytes)?
-        let _ = std.sys.Fs.write_at(fd, 0u64, hdr.view_of())?
-        let frame0_bytes = nedo_metal.npy_npz.encode_f32_slice_le(scene.positions.view_of())
-        let _ = std.sys.Fs.write_at(fd, pos_header_len, frame0_bytes.view_of())?
-        saved_frame_count = 1u64
-        .Some(move fd)
-    } else {
-        .None
     }
-    defer close_opt_fd(move pos_fd_opt)
 
     let geom = nedo_metal.math_util.compute_rest_geometry(
         scene.rest.view_of(),
@@ -1073,6 +1040,51 @@ pub fn run_two_layers_rollout(
     let b_plane_norm = nedo_metal.gpu.Gpu.create_buffer(pos_bytes)?
     defer nedo_metal.gpu.Gpu.destroy_buffer(move b_plane_norm)
 
+    // Only after GPU/shader setup succeeds: remove stale result.json & progress.json on --overwrite,
+    // write steps.npy, and preallocate positions.npy + frame 0.
+    let pos_header_len: u64 = 0u64
+    let saved_steps = Vec.new<i64>()
+    let saved_frame_count: u64 = 0u64
+    let pos_fd_opt: Option<std.os.Fd> = if output_dir is .Some(odir) {
+        std.sys.Fs.make_dir_all(odir)?
+        if overwrite {
+            let stale_res = std.path.join(odir, "result.json")
+            if std.sys.Fs.exists(stale_res) ?? false {
+                std.sys.Fs.remove(stale_res)?
+            }
+            let stale_prog = std.path.join(odir, "progress.json")
+            if std.sys.Fs.exists(stale_prog) ?? false {
+                std.sys.Fs.remove(stale_prog)?
+            }
+        }
+
+        let s: u64 = 0u64
+        while s <= steps {
+            saved_steps.push(s.to_i64())
+            s += 10u64
+        }
+        if saved_steps[saved_steps.len() - 1u64].to_u64() != steps {
+            saved_steps.push(steps.to_i64())
+        }
+        let steps_npy = nedo_metal.npy_npz.encode_npy_i64([saved_steps.len()], saved_steps.view_of())
+        std.sys.Fs.write(std.path.join(odir, "steps.npy"), steps_npy)?
+
+        let hdr = nedo_metal.npy_npz.encode_npy_f32_header([saved_steps.len(), nv, 3u64])
+        pos_header_len = hdr.len()
+        let total_pos_bytes = pos_header_len + saved_steps.len() * pos_bytes
+        let fd = std.sys.Fs.open(std.path.join(odir, "positions.npy"), std.sys.OpenHow.Truncate)?
+        errdefer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, total_pos_bytes)?
+        let _ = std.sys.Fs.write_at(fd, 0u64, hdr.view_of())?
+        let frame0_bytes = nedo_metal.npy_npz.encode_f32_slice_le(scene.positions.view_of())
+        let _ = std.sys.Fs.write_at(fd, pos_header_len, frame0_bytes.view_of())?
+        saved_frame_count = 1u64
+        .Some(move fd)
+    } else {
+        .None
+    }
+    defer close_opt_fd(move pos_fd_opt)
+
     let x_host = scene.positions.clone()
     let v_host = scene.velocities.clone()
     let body_now = body0
@@ -1085,7 +1097,7 @@ pub fn run_two_layers_rollout(
     let search_radius = QUERY_RADIUS + SEARCH_MARGIN
     let max_deg = graph.max_deg.to_u32()
 
-    let cmds = Vec.new<nedo_metal.gpu_ffi.DispatchCmd>()
+    let cmds = Vec.new<nedo_metal.gpu.DispatchCmd>()
     let total_sim_ns: u64 = 0u64
     let first_step_s: f64 = 0.0
 
@@ -1152,7 +1164,7 @@ pub fn run_two_layers_rollout(
             GAMMA,
             mut cmds,
         )?
-        nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
+        nedo_metal.gpu.Gpu.submit_batch(cmds.view_of())?
         let rf0 = nedo_metal.gpu.download_u32(dat.b_refresh, 0u64, 1u64)?
         if rf0[0u64] != 0u32 {
             let (c_vt, c_ee) = refresh_vt_ee_pairs(
@@ -1197,7 +1209,7 @@ pub fn run_two_layers_rollout(
                 max_deg,
                 mut cmds,
             )?
-            let cadd = nedo_metal.gpu.cmd_compute(net.p_vec_add, (nv * 3u64).to_u32(), 128u32)
+            let cadd = nedo_metal.gpu.cmd_compute(net.p_vec_add, (nv * 3u64).to_u32(), 128u32)?
             nedo_metal.gpu.cmd_bind(mut cadd, b_cand)?
             nedo_metal.gpu.cmd_bind(mut cadd, net.buf_update)?
             nedo_metal.gpu.cmd_bind(mut cadd, b_prop)?
@@ -1222,7 +1234,7 @@ pub fn run_two_layers_rollout(
                 mut cmds,
             )?
 
-            let ccom = nedo_metal.gpu.cmd_compute(net.p_commit_iter, (nv * 3u64).to_u32(), 128u32)
+            let ccom = nedo_metal.gpu.cmd_compute(net.p_commit_iter, (nv * 3u64).to_u32(), 128u32)?
             nedo_metal.gpu.cmd_bind(mut ccom, b_cand)?
             nedo_metal.gpu.cmd_bind(mut ccom, b_acc)?
             nedo_metal.gpu.cmd_bind(mut ccom, net.buf_raw)?
@@ -1231,7 +1243,7 @@ pub fn run_two_layers_rollout(
             nedo_metal.gpu.cmd_push_u32(mut ccom, nv.to_u32())?
             cmds.push(move ccom)
 
-            nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
+            nedo_metal.gpu.Gpu.submit_batch(cmds.view_of())?
             let rfi = nedo_metal.gpu.download_u32(dat.b_refresh, 0u64, 1u64)?
             if rfi[0u64] != 0u32 {
                 let (c_vt, c_ee) = refresh_vt_ee_pairs(

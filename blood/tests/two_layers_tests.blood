@@ -20,7 +20,7 @@ test "fake_gpu_garment_network_tile_and_pool_dispatch_schedule" {
             let b_deg = nedo_metal.gpu.Gpu.create_buffer(nv * 4u64)?
             defer nedo_metal.gpu.Gpu.destroy_buffer(move b_deg)
 
-            let cmds = Vec.new<nedo_metal.gpu_ffi.DispatchCmd>()
+            let cmds = Vec.new<nedo_metal.gpu.DispatchCmd>()
             net.encode_forward(b_grad, b_pg, b_pu, b_ls, b_idx, b_deg, 12u32, mut cmds)?
             // Small mesh uses 1-pass pool (19 dispatches); >= 8192 uses 3-pass MLX pool (21 dispatches).
             if nv < 8192u64 {
@@ -28,7 +28,7 @@ test "fake_gpu_garment_network_tile_and_pool_dispatch_schedule" {
             } else {
                 assert cmds.len() == 21u64
             }
-            nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
+            nedo_metal.gpu.Gpu.submit_batch(cmds.view_of())?
         }
         let st = nedo_metal.gpu.FakeGpuInspect.stats()
         assert st.batches_submitted == 2u64
@@ -153,9 +153,9 @@ test "resident_dat_prevents_penetration_and_enforces_trust_budget" {
         let bvb = nedo_metal.gpu.create_buffer_i32([0i32])?
         defer nedo_metal.gpu.Gpu.destroy_buffer(move bvb)
 
-        let cmds = Vec.new<nedo_metal.gpu_ffi.DispatchCmd>()
+        let cmds = Vec.new<nedo_metal.gpu.DispatchCmd>()
         dat.encode_project(bx, by, bx, bf, be, 1u64, bva, bvb, 0u64, bva, bvb, bout, nedo_metal.two_layers.DAT_RADIUS, nedo_metal.two_layers.GAMMA, mut cmds)?
-        nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
+        nedo_metal.gpu.Gpu.submit_batch(cmds.view_of())?
 
         let fracs = nedo_metal.gpu.download_f32(dat.b_minimum, 0u64, 4u64)?
         let out_pos = nedo_metal.gpu.download_f32(bout, 0u64, 12u64)?
@@ -174,7 +174,7 @@ test "resident_dat_prevents_penetration_and_enforces_trust_budget" {
 
         cmds.clear()
         dat.encode_project(bx, by, bref, bf, be, 0u64, bva, bvb, 0u64, bva, bvb, bout, nedo_metal.two_layers.DAT_RADIUS, nedo_metal.two_layers.GAMMA, mut cmds)?
-        nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
+        nedo_metal.gpu.Gpu.submit_batch(cmds.view_of())?
         let rf = nedo_metal.gpu.download_u32(dat.b_refresh, 0u64, 1u64)?
         let out2 = nedo_metal.gpu.download_f32(bout, 0u64, 12u64)?
         assert rf[0u64] == 1u32
@@ -208,11 +208,11 @@ test "device_hinge_angles_match_atan2_at_rounding_boundaries" {
         let bout = nedo_metal.gpu.Gpu.create_buffer(n * 4u64)?
         defer nedo_metal.gpu.Gpu.destroy_buffer(move bout)
 
-        let dc = nedo_metal.gpu.cmd_compute(pipe, n.to_u32(), n.to_u32())
+        let dc = nedo_metal.gpu.cmd_compute(pipe, n.to_u32(), n.to_u32())?
         nedo_metal.gpu.cmd_bind(mut dc, bin)?
         nedo_metal.gpu.cmd_bind(mut dc, bout)?
         nedo_metal.gpu.cmd_push_u32(mut dc, n.to_u32())?
-        nedo_metal.gpu.Gpu.submit_batch([dc], true)?
+        nedo_metal.gpu.Gpu.submit_batch([dc])?
 
         let got = nedo_metal.gpu.download_f32(bout, 0u64, n)?
         for i in 0u64..n {
@@ -312,14 +312,14 @@ test "device_forces_handles_moving_body_elasticity_and_valence_over_16_contacts"
         defer nedo_metal.gpu.Gpu.destroy_buffer(move bvtb)
 
         // Compare gradient with 16 contacts vs all 18 contacts (verifying >16 fallback accumulates real force!)
-        let cmds = Vec.new<nedo_metal.gpu_ffi.DispatchCmd>()
+        let cmds = Vec.new<nedo_metal.gpu.DispatchCmd>()
         df.encode_evaluate(bx, bin, bp, bpts, bmot, bnorm, 16u64, bvta, bvtb, 0u64, bvta, bvtb, mut cmds)?
-        nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
+        nedo_metal.gpu.Gpu.submit_batch(cmds.view_of())?
         let g16 = nedo_metal.gpu.download_f32(df.b_grad, 0u64, nv * 3u64)?
 
         cmds.clear()
         df.encode_evaluate(bx, bin, bp, bpts, bmot, bnorm, 18u64, bvta, bvtb, 0u64, bvta, bvtb, mut cmds)?
-        nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
+        nedo_metal.gpu.Gpu.submit_batch(cmds.view_of())?
         let g18 = nedo_metal.gpu.download_f32(df.b_grad, 0u64, nv * 3u64)?
 
         for val in g18 {

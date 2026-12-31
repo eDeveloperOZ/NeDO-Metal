@@ -1,38 +1,5 @@
 namespace nedo_metal.gpu_ffi
 
-// Flat C-ABI dispatch command matching `NedoDispatchCmd` in `ffi/metal_bridge.m`.
-// Zero padding: 8-byte fields first (208 bytes), twelve u32s (48 bytes), 64-byte inline payload.
-@derive(Eq)
-@repr(C)
-pub struct DispatchCmd {
-    pub pipeline: u64 = 0u64
-    pub buffers: [u64; 12] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
-    pub offsets: [u64; 12] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
-    pub blit_size: u64 = 0u64
-    pub op: u32 = 0u32
-    pub num_buffers: u32 = 0u32
-    pub grid_x: u32 = 1u32
-    pub grid_y: u32 = 1u32
-    pub grid_z: u32 = 1u32
-    pub tg_x: u32 = 1u32
-    pub tg_y: u32 = 1u32
-    pub tg_z: u32 = 1u32
-    pub inline_len: u32 = 0u32
-    pub tg_mem_bytes: u32 = 0u32
-    pub use_threadgroups: u32 = 0u32
-    pub fill_byte: u32 = 0u32
-    pub inline_bytes: [u8; 64] = [
-        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    ]
-}
-
 pub extern service MetalBridge {
     fn init(mut err_buf: [u8]) -> u64 = "nedo_metal_init"
     fn destroy(ctx: u64) = "nedo_metal_destroy"
@@ -63,8 +30,7 @@ pub extern service MetalBridge {
     fn destroy_buffer(ctx: u64, buf: u64) = "nedo_metal_destroy_buffer"
     fn submit_batch(
         ctx: u64,
-        cmds: [DispatchCmd],
-        wait_complete: u32,
+        cmds: [nedo_metal.gpu.DispatchCmd],
         mut err_buf: [u8],
     ) -> i32 = "nedo_metal_submit_batch"
 }

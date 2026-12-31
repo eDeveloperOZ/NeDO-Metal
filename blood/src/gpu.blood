@@ -26,6 +26,40 @@ pub linear struct GpuBuf {
     pub size_bytes: u64
 }
 
+// Opaque C-ABI dispatch command matching `NedoDispatchCmd` in `ffi/metal_bridge.m`.
+// All fields are private to `nedo_metal.gpu`: callers outside this namespace cannot
+// forge or inspect raw handle IDs and must build commands via borrowed-handle helpers.
+@derive(Eq)
+@repr(C)
+pub struct DispatchCmd {
+    priv pipeline: u64 = 0u64
+    priv buffers: [u64; 12] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    priv offsets: [u64; 12] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    priv blit_size: u64 = 0u64
+    priv op: u32 = 0u32
+    priv num_buffers: u32 = 0u32
+    priv grid_x: u32 = 1u32
+    priv grid_y: u32 = 1u32
+    priv grid_z: u32 = 1u32
+    priv tg_x: u32 = 1u32
+    priv tg_y: u32 = 1u32
+    priv tg_z: u32 = 1u32
+    priv inline_len: u32 = 0u32
+    priv tg_mem_bytes: u32 = 0u32
+    priv use_threadgroups: u32 = 0u32
+    priv fill_byte: u32 = 0u32
+    priv inline_bytes: [u8; 64] = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+}
+
 pub const OP_COMPUTE: u32 = 0u32
 pub const OP_BLIT_FILL: u32 = 1u32
 pub const OP_BLIT_COPY: u32 = 2u32
@@ -46,7 +80,7 @@ pub service Gpu {
     fn upload_u32_direct(buf: GpuBuf, offset: u64, data: [u32]) fails { GpuError }
     fn download_u32_direct(buf: GpuBuf, offset: u64, mut out: [u32]) fails { GpuError }
     fn destroy_buffer(move buf: GpuBuf)
-    fn submit_batch(cmds: [nedo_metal.gpu_ffi.DispatchCmd], wait_complete: bool) fails { GpuError }
+    fn submit_batch(cmds: [DispatchCmd]) fails { GpuError }
 }
 
 priv fn cstr_buf_to_str(buf: [u8]) -> str {
@@ -180,10 +214,9 @@ pub layer MetalGpu: Gpu needs { nedo_metal.gpu_ffi.MetalBridge } fails { GpuErro
         nedo_metal.gpu_ffi.MetalBridge.destroy_buffer(ctx, handle)
     }
 
-    fn submit_batch(cmds: [nedo_metal.gpu_ffi.DispatchCmd], wait_complete: bool) fails { GpuError } {
+    fn submit_batch(cmds: [DispatchCmd]) fails { GpuError } {
         let err: [u8; 1024] = [0u8; 1024]
-        let wc: u32 = if wait_complete { 1u32 } else { 0u32 }
-        let rc = nedo_metal.gpu_ffi.MetalBridge.submit_batch(ctx, cmds, wc, mut err)
+        let rc = nedo_metal.gpu_ffi.MetalBridge.submit_batch(ctx, cmds, mut err)
         if rc != 0i32 {
             fail GpuError.SubmitFailed { code: rc, message: cstr_buf_to_str(err) }
         }
@@ -192,8 +225,11 @@ pub layer MetalGpu: Gpu needs { nedo_metal.gpu_ffi.MetalBridge } fails { GpuErro
 
 // --- Safe DispatchCmd builders taking borrowed linear handles (never exposing raw u64 handles) ---
 
-pub fn cmd_compute(pipe: GpuPipe, grid_x: u32, tg_x: u32) -> nedo_metal.gpu_ffi.DispatchCmd {
-    nedo_metal.gpu_ffi.DispatchCmd {
+pub fn cmd_compute(pipe: GpuPipe, grid_x: u32, tg_x: u32) -> DispatchCmd fails { GpuError } {
+    if grid_x == 0u32 || tg_x == 0u32 {
+        fail GpuError.InvalidCommand { message: "compute dispatch requires non-zero grid and threadgroup dimensions" }
+    }
+    DispatchCmd {
         pipeline: pipe.handle,
         op: OP_COMPUTE,
         num_buffers: 0u32,
@@ -209,8 +245,11 @@ pub fn cmd_compute_2d(
     tg_x: u32,
     tg_y: u32,
     use_threadgroups: bool,
-) -> nedo_metal.gpu_ffi.DispatchCmd {
-    nedo_metal.gpu_ffi.DispatchCmd {
+) -> DispatchCmd fails { GpuError } {
+    if grid_x == 0u32 || grid_y == 0u32 || tg_x == 0u32 || tg_y == 0u32 {
+        fail GpuError.InvalidCommand { message: "2D compute dispatch requires non-zero grid and threadgroup dimensions" }
+    }
+    DispatchCmd {
         pipeline: pipe.handle,
         op: OP_COMPUTE,
         num_buffers: 0u32,
@@ -222,28 +261,28 @@ pub fn cmd_compute_2d(
     }
 }
 
-pub fn cmd_bind(mut c: nedo_metal.gpu_ffi.DispatchCmd, buf: GpuBuf) fails { GpuError } {
+pub fn cmd_bind(mut c: DispatchCmd, buf: GpuBuf) fails { GpuError } {
     cmd_bind_offset(mut c, buf, 0u64)?
 }
 
-pub fn cmd_bind_offset(mut c: nedo_metal.gpu_ffi.DispatchCmd, buf: GpuBuf, offset: u64) fails { GpuError } {
+pub fn cmd_bind_offset(mut c: DispatchCmd, buf: GpuBuf, offset: u64) fails { GpuError } {
     let idx = c.num_buffers.to_u64()
     if idx >= 12u64 {
         fail GpuError.InvalidCommand { message: "compute dispatch exceeds 12-buffer limit" }
     }
-    if offset > buf.size_bytes {
-        fail GpuError.InvalidCommand { message: "buffer binding offset exceeds buffer size" }
+    if offset >= buf.size_bytes {
+        fail GpuError.InvalidCommand { message: "buffer binding offset must be strictly less than buffer size" }
     }
     c.buffers[idx] = buf.handle
     c.offsets[idx] = offset
     c.num_buffers += 1u32
 }
 
-pub fn cmd_blit_fill(buf: GpuBuf, offset: u64, size: u64, byte_val: u8) -> nedo_metal.gpu_ffi.DispatchCmd fails { GpuError } {
-    if offset > buf.size_bytes || size > buf.size_bytes - offset {
+pub fn cmd_blit_fill(buf: GpuBuf, offset: u64, size: u64, byte_val: u8) -> DispatchCmd fails { GpuError } {
+    if offset >= buf.size_bytes || size > buf.size_bytes - offset {
         fail GpuError.InvalidCommand { message: "blit_fill range exceeds buffer size" }
     }
-    let c = nedo_metal.gpu_ffi.DispatchCmd {
+    let c = DispatchCmd {
         op: OP_BLIT_FILL,
         blit_size: size,
         fill_byte: byte_val.to_u32(),
@@ -259,14 +298,14 @@ pub fn cmd_blit_copy(
     dst: GpuBuf,
     dst_offset: u64,
     size: u64,
-) -> nedo_metal.gpu_ffi.DispatchCmd fails { GpuError } {
-    if src_offset > src.size_bytes || size > src.size_bytes - src_offset {
+) -> DispatchCmd fails { GpuError } {
+    if src_offset >= src.size_bytes || size > src.size_bytes - src_offset {
         fail GpuError.InvalidCommand { message: "blit_copy source range exceeds buffer size" }
     }
-    if dst_offset > dst.size_bytes || size > dst.size_bytes - dst_offset {
+    if dst_offset >= dst.size_bytes || size > dst.size_bytes - dst_offset {
         fail GpuError.InvalidCommand { message: "blit_copy destination range exceeds buffer size" }
     }
-    let c = nedo_metal.gpu_ffi.DispatchCmd {
+    let c = DispatchCmd {
         op: OP_BLIT_COPY,
         blit_size: size,
     }
@@ -277,7 +316,7 @@ pub fn cmd_blit_copy(
     c
 }
 
-pub fn cmd_push_u32(mut c: nedo_metal.gpu_ffi.DispatchCmd, v: u32) fails { GpuError } {
+pub fn cmd_push_u32(mut c: DispatchCmd, v: u32) fails { GpuError } {
     let at = c.inline_len.to_u64()
     if at + 4u64 > 64u64 {
         fail GpuError.InvalidCommand { message: "inline uniform payload exceeds 64-byte limit" }
@@ -289,11 +328,11 @@ pub fn cmd_push_u32(mut c: nedo_metal.gpu_ffi.DispatchCmd, v: u32) fails { GpuEr
     c.inline_len += 4u32
 }
 
-pub fn cmd_push_i32(mut c: nedo_metal.gpu_ffi.DispatchCmd, v: i32) fails { GpuError } {
+pub fn cmd_push_i32(mut c: DispatchCmd, v: i32) fails { GpuError } {
     cmd_push_u32(mut c, v.to_u32())?
 }
 
-pub fn cmd_push_f32(mut c: nedo_metal.gpu_ffi.DispatchCmd, v: f32) fails { GpuError } {
+pub fn cmd_push_f32(mut c: DispatchCmd, v: f32) fails { GpuError } {
     cmd_push_u32(mut c, v.to_bits())?
 }
 
@@ -628,9 +667,9 @@ pub layer FakeGpu: Gpu, FakeGpuInspect {
         }
     }
 
-    fn submit_batch(cmds: [nedo_metal.gpu_ffi.DispatchCmd], _wait_complete: bool) fails { GpuError } {
+    fn submit_batch(cmds: [DispatchCmd]) fails { GpuError } {
         let res = state.with_mutex { mut s =>
-            // Validate every command & handle before applying mutations.
+            // Validate every command, dimension, handle, and byte range before applying mutations.
             for c in cmds {
                 if c.op == OP_COMPUTE {
                     if c.num_buffers > 12u32 {
@@ -638,6 +677,11 @@ pub layer FakeGpu: Gpu, FakeGpuInspect {
                     }
                     if c.inline_len > 64u32 {
                         return Result.Err(GpuError.SubmitFailed { code: -7i32, message: "compute dispatch inline payload exceeds 64-byte limit" })
+                    }
+                    if c.grid_x == 0u32 || c.grid_y == 0u32 || c.grid_z == 0u32
+                        || c.tg_x == 0u32 || c.tg_y == 0u32 || c.tg_z == 0u32
+                    {
+                        return Result.Err(GpuError.SubmitFailed { code: -8i32, message: "compute dispatch has zero grid or threadgroup dimension" })
                     }
                     if !s.pipes.contains(c.pipeline) {
                         return Result.Err(GpuError.SubmitFailed { code: -4i32, message: "invalid or destroyed pipeline handle" })
@@ -647,15 +691,15 @@ pub layer FakeGpu: Gpu, FakeGpuInspect {
                         let .Some(bview) = s.buffers.get_view(bh) else {
                             return Result.Err(GpuError.SubmitFailed { code: -4i32, message: "invalid or destroyed buffer handle in compute dispatch" })
                         }
-                        if c.offsets[bi] > bview.len() {
-                            return Result.Err(GpuError.SubmitFailed { code: -2i32, message: "buffer offset out of bounds in compute dispatch" })
+                        if c.offsets[bi] >= bview.len() {
+                            return Result.Err(GpuError.SubmitFailed { code: -2i32, message: "buffer offset must be strictly less than buffer length" })
                         }
                     }
                 } else if c.op == OP_BLIT_FILL {
                     let .Some(bview) = s.buffers.get_view(c.buffers[0u64]) else {
                         return Result.Err(GpuError.SubmitFailed { code: -4i32, message: "invalid or destroyed buffer handle in blit_fill" })
                     }
-                    if c.offsets[0u64] > bview.len() || c.blit_size > bview.len() - c.offsets[0u64] {
+                    if c.offsets[0u64] >= bview.len() || c.blit_size > bview.len() - c.offsets[0u64] {
                         return Result.Err(GpuError.SubmitFailed { code: -2i32, message: "blit_fill out of bounds" })
                     }
                 } else if c.op == OP_BLIT_COPY {
@@ -665,10 +709,10 @@ pub layer FakeGpu: Gpu, FakeGpuInspect {
                     let .Some(dv) = s.buffers.get_view(c.buffers[1u64]) else {
                         return Result.Err(GpuError.SubmitFailed { code: -4i32, message: "invalid or destroyed destination buffer in blit_copy" })
                     }
-                    if c.offsets[0u64] > sv.len() || c.blit_size > sv.len() - c.offsets[0u64] {
+                    if c.offsets[0u64] >= sv.len() || c.blit_size > sv.len() - c.offsets[0u64] {
                         return Result.Err(GpuError.SubmitFailed { code: -2i32, message: "blit_copy src out of bounds" })
                     }
-                    if c.offsets[1u64] > dv.len() || c.blit_size > dv.len() - c.offsets[1u64] {
+                    if c.offsets[1u64] >= dv.len() || c.blit_size > dv.len() - c.offsets[1u64] {
                         return Result.Err(GpuError.SubmitFailed { code: -2i32, message: "blit_copy dst out of bounds" })
                     }
                 } else {

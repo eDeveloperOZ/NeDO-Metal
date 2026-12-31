@@ -11,7 +11,6 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -434,7 +433,8 @@ def main() -> None:
     if not args.binary.exists():
         sys.exit(f"Blood binary not found at {args.binary}; build it first with `cd blood && blood build --opt 3 -o nedo-metal-blood`")
 
-    if args.regenerate or not (args.fixtures / "two_layers_30step" / "positions.npy").exists():
+    marker = args.fixtures / ".nedo_blood_parity_fixtures"
+    if args.regenerate or not marker.is_file() or not (args.fixtures / "two_layers_30step" / "positions.npy").exists():
         gen_script = Path(__file__).with_name("generate_parity_fixtures.py")
         subprocess.run(
             [sys.executable, str(gen_script), "--data", str(args.data), "--out", str(args.fixtures)],

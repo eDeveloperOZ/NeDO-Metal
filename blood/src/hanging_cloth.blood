@@ -454,7 +454,7 @@ pub fn simulate_hanging_cloth(
     let frames = Vec.with_capacity<Vec<f32>>(steps + 1u64)
     frames.push(x_host.clone())
 
-    let cmds = Vec.new<nedo_metal.gpu_ffi.DispatchCmd>()
+    let cmds = Vec.new<nedo_metal.gpu.DispatchCmd>()
     let max_deg = cloth.graph.max_deg.to_u32()
     let nv32 = nv.to_u32()
     let nf32 = cloth.num_faces.to_u32()
@@ -482,7 +482,7 @@ pub fn simulate_hanging_cloth(
         // Batch ALL `iterations` (e.g. 30) into ONE Metal command buffer!
         cmds.clear()
         for _ in 0u64..iterations {
-            let cv = nedo_metal.gpu.cmd_compute(p_vert, nv32, 128u32)
+            let cv = nedo_metal.gpu.cmd_compute(p_vert, nv32, 128u32)?
             nedo_metal.gpu.cmd_bind(mut cv, b_x)?
             nedo_metal.gpu.cmd_bind(mut cv, b_inertial)?
             nedo_metal.gpu.cmd_bind(mut cv, b_mass)?
@@ -490,7 +490,7 @@ pub fn simulate_hanging_cloth(
             nedo_metal.gpu.cmd_push_i32(mut cv, nv32.to_i32())?
             cmds.push(move cv)
 
-            let ce = nedo_metal.gpu.cmd_compute(p_elastic, erows32, 128u32)
+            let ce = nedo_metal.gpu.cmd_compute(p_elastic, erows32, 128u32)?
             nedo_metal.gpu.cmd_bind(mut ce, b_x)?
             nedo_metal.gpu.cmd_bind(mut ce, b_faces)?
             nedo_metal.gpu.cmd_bind(mut ce, b_hinges)?
@@ -505,7 +505,7 @@ pub fn simulate_hanging_cloth(
             nedo_metal.gpu.cmd_push_f32(mut ce, HANGING_SLOPE)?
             cmds.push(move ce)
 
-            let cg = nedo_metal.gpu.cmd_compute(p_gather, nv32, 128u32)
+            let cg = nedo_metal.gpu.cmd_compute(p_gather, nv32, 128u32)?
             nedo_metal.gpu.cmd_bind(mut cg, b_base_grad)?
             nedo_metal.gpu.cmd_bind(mut cg, b_terms)?
             nedo_metal.gpu.cmd_bind(mut cg, b_offsets)?
@@ -526,7 +526,7 @@ pub fn simulate_hanging_cloth(
                 mut cmds,
             )?
 
-            let cu = nedo_metal.gpu.cmd_compute(net.p_hanging_apply, nv32 * 3u32, 128u32)
+            let cu = nedo_metal.gpu.cmd_compute(net.p_hanging_apply, nv32 * 3u32, 128u32)?
             nedo_metal.gpu.cmd_bind(mut cu, b_x)?
             nedo_metal.gpu.cmd_bind(mut cu, b_rest)?
             nedo_metal.gpu.cmd_bind(mut cu, net.buf_update)?
@@ -537,7 +537,7 @@ pub fn simulate_hanging_cloth(
             nedo_metal.gpu.cmd_push_u32(mut cu, nv32)?
             cmds.push(move cu)
         }
-        nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
+        nedo_metal.gpu.Gpu.submit_batch(cmds.view_of())?
 
         let next_x = nedo_metal.gpu.download_f32(b_x, 0u64, nv * 3u64)?
         for k in 0u64..(nv * 3u64) {

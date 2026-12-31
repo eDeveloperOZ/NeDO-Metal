@@ -4,9 +4,9 @@ A genuine, native **Blood** (`v0.0.28`) + Apple Silicon **Metal** port of [NeDO-
 
 ## Architecture
 
-- **Thin, dumb Objective-C ARC Metal bridge** ([ffi/metal_bridge.m](ffi/metal_bridge.m)): Exposes only generic low-level Metal primitives via `extern service MetalBridge` (device/queue lifecycle, runtime `newLibraryWithSource` shader compilation with explicit `MTLMathModeSafe` / macOS 14 fallback, pipeline creation, shared `MTLBuffer` allocation and typed `memcpy` transfers, and flat `@repr(C)` `DispatchCmd` compute/blit batch replay). Tracks every live library/pipeline/buffer handle and validates handle liveness, buffer offsets, inline byte limits (<=64B), buffer slot limits (<=12), and blit ranges before encoding. Contains **zero** physics, neural-network, BVH, collision, or solver logic.
+- **Thin, dumb Objective-C ARC Metal bridge** ([ffi/metal_bridge.m](ffi/metal_bridge.m)): Exposes only generic low-level Metal primitives via `extern service MetalBridge` (device/queue lifecycle, runtime `newLibraryWithSource` shader compilation with explicit `MTLMathModeSafe` / macOS 14 fallback, pipeline creation, shared `MTLBuffer` allocation and typed `memcpy` transfers, and flat `@repr(C)` synchronous `DispatchCmd` compute/blit batch replay). Assigns monotonically increasing, never-reused `uint64_t` handle IDs (never raw object pointers), and validates handle liveness, strict buffer offsets (`offset < length`), non-zero dispatch dimensions, inline byte limits (<=64B), buffer slot limits (<=12), and blit ranges before encoding. Contains **zero** physics, neural-network, BVH, collision, or solver logic.
 - **Typed Blood `Gpu` service & compile-time `linear` handles** ([src/gpu.blood](src/gpu.blood)):
-  - `GpuLib`, `GpuPipe`, and `GpuBuf` are `linear struct` types with **private** raw handles — Blood's ownership checker enforces explicit destruction on every normal and error exit path (via `defer` / `errdefer`), and command builders (`cmd_compute`, `cmd_bind`, `cmd_bind_offset`, `cmd_blit_fill`, `cmd_blit_copy`, `cmd_push_*`) take borrowed linear handles and return `GpuError.InvalidCommand` on any limit or bounds violation.
+  - `GpuLib`, `GpuPipe`, and `GpuBuf` are `linear struct` types and `DispatchCmd` is an opaque descriptor with **private** fields — Blood's ownership checker enforces explicit destruction on every normal and error exit path (via `defer` / `errdefer`), and command builders (`cmd_compute`, `cmd_bind`, `cmd_bind_offset`, `cmd_blit_fill`, `cmd_blit_copy`, `cmd_push_*`) take borrowed linear handles and return `GpuError.InvalidCommand` on any limit, zero-dimension, or bounds violation. Submissions are synchronous-only (`Gpu.submit_batch(cmds)`).
   - All neural and solver orchestration declares `needs { Gpu } fails { GpuError }`, enabling fast, hardware-free orchestration & negative-guard tests via the in-memory `FakeGpu` / `FakeGpuInspect` layer (`provide { FakeGpu }`) alongside native Metal hardware tests (`blood test --engine native --timeout 90`).
 - **Standalone Metal shaders** ([shaders/](shaders/)): All 11 `.metal` fragments and inline Python kernels extracted into 6 standalone, runtime-compiled `.metal` libraries — **all compiled with `safe_math = true` (`MTLMathModeSafe`)** — with explicit constant parameter structs and packed 3-float position storage (12-byte stride):
   - [shaders/network_fp32.metal](shaders/network_fp32.metal): Hanging-cloth FP32 96-channel graph optimizer (RMS, exact SiLU, 2-region FP32 `erf` GELU, LayerNorm, neighbor mean, pooling, scale head).
@@ -28,11 +28,13 @@ Recorded in [benchmarks/two-layers-m3max.json](benchmarks/two-layers-m3max.json)
 
 | Metric | Python/MLX/Warp (M3 Max) | Native Blood (`v0.0.28`) + Metal |
 |---|---:|---:|
-| Simulation time (4,040 steps, 5 iters) | ~500+ s | **132.03 s** (**6.12 effective FPS**) |
+| Simulation time (4,040 steps, 5 iters) | 282.06 s | **132.03 s** (**6.12 effective FPS**) |
 | Contact refreshes | 10,035 | **9,718** |
 | CGAL self-intersection frames (of 405) | 0 (mean 0.0, max 0) | **0 (mean 0.0, max 0)** |
 | CGAL inter-layer frames (of 405) | 0 (mean 0.0, max 0) | **0 (mean 0.0, max 0)** |
 | CGAL body-intersection frames (of 405) | 28 (mean 1.48, max 77) | **15 (mean 0.533, max 46)** |
+
+*Note: Multi-layer cloth contact trajectories over 4,040 steps exhibit single-run chaotic sensitivity to FP16 rounding; both runs maintain 0 self and 0 inter-layer intersections and comparable low body-contact counts.*
 
 ## Prerequisites
 
