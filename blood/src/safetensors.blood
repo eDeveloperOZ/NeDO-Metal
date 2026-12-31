@@ -261,12 +261,40 @@ pub fn load_checkpoint(path: str) -> CheckpointWeights needs { std.sys.Fs } fail
     parse_checkpoint(bytes.view_of())?
 }
 
-pub fn resolve_checkpoint_path() -> str needs { std.sys.Fs } {
+priv fn ckpt_exe_dir() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(b) = std.os.argv0_bytes() else { return .None }
+    let s = std.text.from_utf8_lossy(b.view_of())
+    if s.is_empty() { return .None }
+    let resolved = std.sys.Fs.resolve(s) catch { std.sys.IoError { .. } => s }
+    let parent = std.path.parent(resolved) catch { NotFound { .. } => return .None }
+    if parent.is_empty() { .None } else { .Some(parent) }
+}
+
+pub fn resolve_checkpoint_path() -> str needs { std.sys.Fs, std.sys.Env } {
     if std.sys.Fs.exists("checkpoints/nedo.safetensors") ?? false {
-        "checkpoints/nedo.safetensors"
-    } else if std.sys.Fs.exists("../checkpoints/nedo.safetensors") ?? false {
-        "../checkpoints/nedo.safetensors"
-    } else {
-        "checkpoints/nedo.safetensors"
+        return "checkpoints/nedo.safetensors"
     }
+    if std.sys.Fs.exists("../checkpoints/nedo.safetensors") ?? false {
+        return "../checkpoints/nedo.safetensors"
+    }
+    if ckpt_exe_dir() is .Some(ed) {
+        let e1 = std.path.join(ed, "checkpoints/nedo.safetensors")
+        if std.sys.Fs.exists(e1) ?? false { return e1 }
+        let e2 = std.path.join(ed, "../checkpoints/nedo.safetensors")
+        if std.sys.Fs.exists(e2) ?? false { return e2 }
+    }
+    "checkpoints/nedo.safetensors"
+}
+
+pub fn resolve_checkpoint_path_from(explicit: Option<str>, assets_dir: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } {
+    if explicit is .Some(p) {
+        return p.clone()
+    }
+    if assets_dir is .Some(base) {
+        let c1 = std.path.join(base, "checkpoints/nedo.safetensors")
+        if std.sys.Fs.exists(c1) ?? false { return c1 }
+        let c2 = std.path.join(base, "../checkpoints/nedo.safetensors")
+        if std.sys.Fs.exists(c2) ?? false { return c2 }
+    }
+    resolve_checkpoint_path()
 }

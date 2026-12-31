@@ -14,11 +14,13 @@ test "fake_gpu_buffers_blits_and_dispatches" {
             defer nedo_metal.gpu.Gpu.destroy_buffer(move b)
 
             let cmds = Vec.new<nedo_metal.gpu_ffi.DispatchCmd>()
-            cmds.push(nedo_metal.gpu.cmd_blit_copy(a, 0u64, b, 0u64, 16u64))
-            cmds.push(nedo_metal.gpu.cmd_blit_fill(a, 0u64, 16u64, 0u8))
-            let dc = nedo_metal.gpu.cmd_compute(pipe, 4u32, 4u32, [a.raw_handle(), b.raw_handle()])
-            nedo_metal.gpu.cmd_push_u32(mut dc, 4u32)
-            cmds.push(dc)
+            cmds.push(nedo_metal.gpu.cmd_blit_copy(a, 0u64, b, 0u64, 16u64)?)
+            cmds.push(nedo_metal.gpu.cmd_blit_fill(a, 0u64, 16u64, 0u8)?)
+            let dc = nedo_metal.gpu.cmd_compute(pipe, 4u32, 4u32)
+            nedo_metal.gpu.cmd_bind(mut dc, a)?
+            nedo_metal.gpu.cmd_bind(mut dc, b)?
+            nedo_metal.gpu.cmd_push_u32(mut dc, 4u32)?
+            cmds.push(move dc)
             nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
 
             let out_b = nedo_metal.gpu.download_f32(b, 0u64, 4u64)?
@@ -46,8 +48,109 @@ test "fake_gpu_buffers_blits_and_dispatches" {
     }
 }
 
+test "fake_gpu_rejects_destroyed_handles_and_invalid_commands" {
+    provide { nedo_metal.gpu.FakeGpu } {
+        let lib = nedo_metal.gpu.Gpu.compile_library("kernel void k() {}", true)?
+        defer nedo_metal.gpu.Gpu.destroy_library(move lib)
+        let pipe = nedo_metal.gpu.Gpu.create_pipeline(lib, "k")?
+        defer nedo_metal.gpu.Gpu.destroy_pipeline(move pipe)
+        let a = nedo_metal.gpu.Gpu.create_buffer(16u64)?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move a)
+
+        // 1. Exceeding 12 buffer bindings fails explicitly.
+        let dc_many = nedo_metal.gpu.cmd_compute(pipe, 1u32, 1u32)
+        for _ in 0u64..12u64 {
+            nedo_metal.gpu.cmd_bind(mut dc_many, a)?
+        }
+        let too_many_bufs = try {
+            nedo_metal.gpu.cmd_bind(mut dc_many, a)?
+            false
+        } catch {
+            nedo_metal.gpu.GpuError.InvalidCommand { .. } => true
+            nedo_metal.gpu.GpuError.InitFailed { .. }
+            | nedo_metal.gpu.GpuError.CompileFailed { .. }
+            | nedo_metal.gpu.GpuError.PipelineFailed { .. }
+            | nedo_metal.gpu.GpuError.AllocFailed { .. }
+            | nedo_metal.gpu.GpuError.TransferFailed { .. }
+            | nedo_metal.gpu.GpuError.SubmitFailed { .. } => false
+        }
+        assert too_many_bufs
+
+        // 2. Exceeding 64 inline uniform bytes fails explicitly.
+        let dc_inline = nedo_metal.gpu.cmd_compute(pipe, 1u32, 1u32)
+        for _ in 0u64..16u64 {
+            nedo_metal.gpu.cmd_push_u32(mut dc_inline, 1u32)?
+        }
+        let too_many_bytes = try {
+            nedo_metal.gpu.cmd_push_u32(mut dc_inline, 2u32)?
+            false
+        } catch {
+            nedo_metal.gpu.GpuError.InvalidCommand { .. } => true
+            nedo_metal.gpu.GpuError.InitFailed { .. }
+            | nedo_metal.gpu.GpuError.CompileFailed { .. }
+            | nedo_metal.gpu.GpuError.PipelineFailed { .. }
+            | nedo_metal.gpu.GpuError.AllocFailed { .. }
+            | nedo_metal.gpu.GpuError.TransferFailed { .. }
+            | nedo_metal.gpu.GpuError.SubmitFailed { .. } => false
+        }
+        assert too_many_bytes
+
+        // 3. Out-of-bounds blit fill and offset binding fail explicitly.
+        let bad_blit = try {
+            let _ = nedo_metal.gpu.cmd_blit_fill(a, 12u64, 8u64, 0u8)?
+            false
+        } catch {
+            nedo_metal.gpu.GpuError.InvalidCommand { .. } => true
+            nedo_metal.gpu.GpuError.InitFailed { .. }
+            | nedo_metal.gpu.GpuError.CompileFailed { .. }
+            | nedo_metal.gpu.GpuError.PipelineFailed { .. }
+            | nedo_metal.gpu.GpuError.AllocFailed { .. }
+            | nedo_metal.gpu.GpuError.TransferFailed { .. }
+            | nedo_metal.gpu.GpuError.SubmitFailed { .. } => false
+        }
+        assert bad_blit
+
+        let bad_offset = try {
+            let dc_off = nedo_metal.gpu.cmd_compute(pipe, 1u32, 1u32)
+            nedo_metal.gpu.cmd_bind_offset(mut dc_off, a, 32u64)?
+            false
+        } catch {
+            nedo_metal.gpu.GpuError.InvalidCommand { .. } => true
+            nedo_metal.gpu.GpuError.InitFailed { .. }
+            | nedo_metal.gpu.GpuError.CompileFailed { .. }
+            | nedo_metal.gpu.GpuError.PipelineFailed { .. }
+            | nedo_metal.gpu.GpuError.AllocFailed { .. }
+            | nedo_metal.gpu.GpuError.TransferFailed { .. }
+            | nedo_metal.gpu.GpuError.SubmitFailed { .. } => false
+        }
+        assert bad_offset
+
+        // 4. Submitting a command referencing a destroyed buffer fails cleanly (use-after-destroy guard).
+        let dc_stale = nedo_metal.gpu.cmd_compute(pipe, 4u32, 4u32)
+        {
+            let stale_buf = nedo_metal.gpu.Gpu.create_buffer(16u64)?
+            defer nedo_metal.gpu.Gpu.destroy_buffer(move stale_buf)
+            nedo_metal.gpu.cmd_bind(mut dc_stale, stale_buf)?
+        }
+
+        let stale_rejected = try {
+            nedo_metal.gpu.Gpu.submit_batch([dc_stale], true)?
+            false
+        } catch {
+            nedo_metal.gpu.GpuError.SubmitFailed { .. } => true
+            nedo_metal.gpu.GpuError.InitFailed { .. }
+            | nedo_metal.gpu.GpuError.CompileFailed { .. }
+            | nedo_metal.gpu.GpuError.PipelineFailed { .. }
+            | nedo_metal.gpu.GpuError.AllocFailed { .. }
+            | nedo_metal.gpu.GpuError.TransferFailed { .. }
+            | nedo_metal.gpu.GpuError.InvalidCommand { .. } => false
+        }
+        assert stale_rejected
+    }
+}
+
 @target(os: "macos")
-test "metal_gpu_add_one_kernel_roundtrip" {
+test "metal_gpu_add_one_kernel_roundtrip_and_use_after_destroy_guard" {
     provide { nedo_metal.gpu_ffi.MetalBridge, nedo_metal.gpu.MetalGpu } {
         let name = nedo_metal.gpu.Gpu.device_name()
         assert name.len() > 0u64
@@ -76,9 +179,11 @@ test "metal_gpu_add_one_kernel_roundtrip" {
         let out = nedo_metal.gpu.Gpu.create_buffer(16u64)?
         defer nedo_metal.gpu.Gpu.destroy_buffer(move out)
 
-        let dc = nedo_metal.gpu.cmd_compute(pipe, 4u32, 4u32, [inp.raw_handle(), out.raw_handle()])
-        nedo_metal.gpu.cmd_push_u32(mut dc, 4u32)
-        nedo_metal.gpu.cmd_push_f32(mut dc, 10.5f32)
+        let dc = nedo_metal.gpu.cmd_compute(pipe, 4u32, 4u32)
+        nedo_metal.gpu.cmd_bind(mut dc, inp)?
+        nedo_metal.gpu.cmd_bind(mut dc, out)?
+        nedo_metal.gpu.cmd_push_u32(mut dc, 4u32)?
+        nedo_metal.gpu.cmd_push_f32(mut dc, 10.5f32)?
         nedo_metal.gpu.Gpu.submit_batch([dc], true)?
 
         let got = nedo_metal.gpu.download_f32(out, 0u64, 4u64)?
@@ -86,6 +191,31 @@ test "metal_gpu_add_one_kernel_roundtrip" {
         assert got[1u64] == 13.0f32
         assert got[2u64] == 7.5f32
         assert got[3u64] == 14.75f32
+
+        // Hardware bridge must also reject a destroyed buffer handle before encoding Metal commands.
+        let dc_bad = nedo_metal.gpu.cmd_compute(pipe, 4u32, 4u32)
+        {
+            let doomed = nedo_metal.gpu.Gpu.create_buffer(16u64)?
+            defer nedo_metal.gpu.Gpu.destroy_buffer(move doomed)
+            nedo_metal.gpu.cmd_bind(mut dc_bad, doomed)?
+            nedo_metal.gpu.cmd_bind(mut dc_bad, out)?
+            nedo_metal.gpu.cmd_push_u32(mut dc_bad, 4u32)?
+            nedo_metal.gpu.cmd_push_f32(mut dc_bad, 1.0f32)?
+        }
+
+        let bridge_rejected = try {
+            nedo_metal.gpu.Gpu.submit_batch([dc_bad], true)?
+            false
+        } catch {
+            nedo_metal.gpu.GpuError.SubmitFailed { .. } => true
+            nedo_metal.gpu.GpuError.InitFailed { .. }
+            | nedo_metal.gpu.GpuError.CompileFailed { .. }
+            | nedo_metal.gpu.GpuError.PipelineFailed { .. }
+            | nedo_metal.gpu.GpuError.AllocFailed { .. }
+            | nedo_metal.gpu.GpuError.TransferFailed { .. }
+            | nedo_metal.gpu.GpuError.InvalidCommand { .. } => false
+        }
+        assert bridge_rejected
     }
 }
 
@@ -107,4 +237,3 @@ test "compile_all_standalone_metal_shaders_runtime" {
         }
     }
 }
-

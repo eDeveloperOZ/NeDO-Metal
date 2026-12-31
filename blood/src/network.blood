@@ -365,7 +365,7 @@ priv fn push_fp32_linear(
     out_dim: u32,
     act_mode: u32,
     add_skip: u32,
-) {
+) fails { nedo_metal.gpu.GpuError } {
     let tg_x: u32 = if out_dim >= 32u32 { 32u32 } else { out_dim }
     let tg_y: u32 = 128u32 / tg_x
     let dc = nedo_metal.gpu.cmd_compute_2d(
@@ -375,17 +375,21 @@ priv fn push_fp32_linear(
         tg_x,
         if tg_y == 0u32 { 1u32 } else { tg_y },
         false,
-        [x.raw_handle(), w.raw_handle(), b.raw_handle(), skip.raw_handle(), y.raw_handle()],
     )
-    nedo_metal.gpu.cmd_push_u32(mut dc, n_rows)
-    nedo_metal.gpu.cmd_push_u32(mut dc, in_dim)
-    nedo_metal.gpu.cmd_push_u32(mut dc, out_dim)
-    nedo_metal.gpu.cmd_push_u32(mut dc, act_mode)
-    nedo_metal.gpu.cmd_push_u32(mut dc, add_skip)
-    cmds.push(dc)
+    nedo_metal.gpu.cmd_bind(mut dc, x)?
+    nedo_metal.gpu.cmd_bind(mut dc, w)?
+    nedo_metal.gpu.cmd_bind(mut dc, b)?
+    nedo_metal.gpu.cmd_bind(mut dc, skip)?
+    nedo_metal.gpu.cmd_bind(mut dc, y)?
+    nedo_metal.gpu.cmd_push_u32(mut dc, n_rows)?
+    nedo_metal.gpu.cmd_push_u32(mut dc, in_dim)?
+    nedo_metal.gpu.cmd_push_u32(mut dc, out_dim)?
+    nedo_metal.gpu.cmd_push_u32(mut dc, act_mode)?
+    nedo_metal.gpu.cmd_push_u32(mut dc, add_skip)?
+    cmds.push(move dc)
 }
 
-// Appends all 17 compute dispatches for one FP32 NeDO forward pass into `cmds`.
+// Appends all 19 compute dispatches for one FP32 NeDO forward pass into `cmds`.
 pub fn Fp32Network.encode_forward(
     net: Fp32Network,
     grad: nedo_metal.gpu.GpuBuf,
@@ -397,180 +401,135 @@ pub fn Fp32Network.encode_forward(
     degree: nedo_metal.gpu.GpuBuf,
     max_deg: u32,
     mut cmds: Vec<nedo_metal.gpu_ffi.DispatchCmd>,
-) {
+) fails { nedo_metal.gpu.GpuError } {
     let nv = net.num_verts.to_u32()
     let num_blocks = div_ceil_u32(nv * 3u32, 256u32)
 
     // 1-4: RMS reduction
-    let c1 = nedo_metal.gpu.cmd_compute_2d(
-        net.p_rms_peak_blocks,
-        num_blocks,
-        1u32,
-        256u32,
-        1u32,
-        true,
-        [grad.raw_handle(), pinned.raw_handle(), net.buf_raw.raw_handle(), net.buf_blocks.raw_handle()],
-    )
-    nedo_metal.gpu.cmd_push_u32(mut c1, nv)
-    nedo_metal.gpu.cmd_push_u32(mut c1, num_blocks)
-    nedo_metal.gpu.cmd_push_f32(mut c1, net.denom_count)
-    cmds.push(c1)
+    let c1 = nedo_metal.gpu.cmd_compute_2d(net.p_rms_peak_blocks, num_blocks, 1u32, 256u32, 1u32, true)
+    nedo_metal.gpu.cmd_bind(mut c1, grad)?
+    nedo_metal.gpu.cmd_bind(mut c1, pinned)?
+    nedo_metal.gpu.cmd_bind(mut c1, net.buf_raw)?
+    nedo_metal.gpu.cmd_bind(mut c1, net.buf_blocks)?
+    nedo_metal.gpu.cmd_push_u32(mut c1, nv)?
+    nedo_metal.gpu.cmd_push_u32(mut c1, num_blocks)?
+    nedo_metal.gpu.cmd_push_f32(mut c1, net.denom_count)?
+    cmds.push(move c1)
 
-    let c2 = nedo_metal.gpu.cmd_compute_2d(
-        net.p_rms_peak_finish,
-        1u32,
-        1u32,
-        256u32,
-        1u32,
-        true,
-        [net.buf_blocks.raw_handle(), net.buf_scalars.raw_handle()],
-    )
-    nedo_metal.gpu.cmd_push_u32(mut c2, nv)
-    nedo_metal.gpu.cmd_push_u32(mut c2, num_blocks)
-    nedo_metal.gpu.cmd_push_f32(mut c2, net.denom_count)
-    cmds.push(c2)
+    let c2 = nedo_metal.gpu.cmd_compute_2d(net.p_rms_peak_finish, 1u32, 1u32, 256u32, 1u32, true)
+    nedo_metal.gpu.cmd_bind(mut c2, net.buf_blocks)?
+    nedo_metal.gpu.cmd_bind(mut c2, net.buf_scalars)?
+    nedo_metal.gpu.cmd_push_u32(mut c2, nv)?
+    nedo_metal.gpu.cmd_push_u32(mut c2, num_blocks)?
+    nedo_metal.gpu.cmd_push_f32(mut c2, net.denom_count)?
+    cmds.push(move c2)
 
-    let c3 = nedo_metal.gpu.cmd_compute_2d(
-        net.p_rms_sq_blocks,
-        num_blocks,
-        1u32,
-        256u32,
-        1u32,
-        true,
-        [net.buf_raw.raw_handle(), net.buf_scalars.raw_handle(), net.buf_blocks.raw_handle()],
-    )
-    nedo_metal.gpu.cmd_push_u32(mut c3, nv)
-    nedo_metal.gpu.cmd_push_u32(mut c3, num_blocks)
-    nedo_metal.gpu.cmd_push_f32(mut c3, net.denom_count)
-    cmds.push(c3)
+    let c3 = nedo_metal.gpu.cmd_compute_2d(net.p_rms_sq_blocks, num_blocks, 1u32, 256u32, 1u32, true)
+    nedo_metal.gpu.cmd_bind(mut c3, net.buf_raw)?
+    nedo_metal.gpu.cmd_bind(mut c3, net.buf_scalars)?
+    nedo_metal.gpu.cmd_bind(mut c3, net.buf_blocks)?
+    nedo_metal.gpu.cmd_push_u32(mut c3, nv)?
+    nedo_metal.gpu.cmd_push_u32(mut c3, num_blocks)?
+    nedo_metal.gpu.cmd_push_f32(mut c3, net.denom_count)?
+    cmds.push(move c3)
 
-    let c4 = nedo_metal.gpu.cmd_compute_2d(
-        net.p_rms_finish,
-        1u32,
-        1u32,
-        256u32,
-        1u32,
-        true,
-        [net.buf_blocks.raw_handle(), net.buf_scalars.raw_handle()],
-    )
-    nedo_metal.gpu.cmd_push_u32(mut c4, nv)
-    nedo_metal.gpu.cmd_push_u32(mut c4, num_blocks)
-    nedo_metal.gpu.cmd_push_f32(mut c4, net.denom_count)
-    cmds.push(c4)
+    let c4 = nedo_metal.gpu.cmd_compute_2d(net.p_rms_finish, 1u32, 1u32, 256u32, 1u32, true)
+    nedo_metal.gpu.cmd_bind(mut c4, net.buf_blocks)?
+    nedo_metal.gpu.cmd_bind(mut c4, net.buf_scalars)?
+    nedo_metal.gpu.cmd_push_u32(mut c4, nv)?
+    nedo_metal.gpu.cmd_push_u32(mut c4, num_blocks)?
+    nedo_metal.gpu.cmd_push_f32(mut c4, net.denom_count)?
+    cmds.push(move c4)
 
     // 5: features [N, 9]
-    let c5 = nedo_metal.gpu.cmd_compute(
-        net.p_make_features,
-        nv,
-        128u32,
-        [
-            net.buf_raw.raw_handle(),
-            prev_grad.raw_handle(),
-            prev_update.raw_handle(),
-            log_scale.raw_handle(),
-            pinned.raw_handle(),
-            net.buf_scalars.raw_handle(),
-            net.buf_feat.raw_handle(),
-        ],
-    )
-    nedo_metal.gpu.cmd_push_u32(mut c5, nv)
-    cmds.push(c5)
+    let c5 = nedo_metal.gpu.cmd_compute(net.p_make_features, nv, 128u32)
+    nedo_metal.gpu.cmd_bind(mut c5, net.buf_raw)?
+    nedo_metal.gpu.cmd_bind(mut c5, prev_grad)?
+    nedo_metal.gpu.cmd_bind(mut c5, prev_update)?
+    nedo_metal.gpu.cmd_bind(mut c5, log_scale)?
+    nedo_metal.gpu.cmd_bind(mut c5, pinned)?
+    nedo_metal.gpu.cmd_bind(mut c5, net.buf_scalars)?
+    nedo_metal.gpu.cmd_bind(mut c5, net.buf_feat)?
+    nedo_metal.gpu.cmd_push_u32(mut c5, nv)?
+    cmds.push(move c5)
 
     // 6-7: input_encoder (9 -> 96 SiLU -> 96)
-    push_fp32_linear(mut cmds, net.p_linear, net.buf_feat, net.w_in0, net.b_in0, net.buf_h0, net.buf_h0, nv, 9u32, 96u32, 1u32, 0u32)
-    push_fp32_linear(mut cmds, net.p_linear, net.buf_h0, net.w_in2, net.b_in2, net.buf_h1, net.buf_h1, nv, 96u32, 96u32, 0u32, 0u32)
+    push_fp32_linear(mut cmds, net.p_linear, net.buf_feat, net.w_in0, net.b_in0, net.buf_h0, net.buf_h0, nv, 9u32, 96u32, 1u32, 0u32)?
+    push_fp32_linear(mut cmds, net.p_linear, net.buf_h0, net.w_in2, net.b_in2, net.buf_h1, net.buf_h1, nv, 96u32, 96u32, 0u32, 0u32)?
 
     // 8: norm1 -> buf_norm
-    let c8 = nedo_metal.gpu.cmd_compute(
-        net.p_layernorm,
-        nv * 32u32,
-        256u32,
-        [net.buf_h1.raw_handle(), net.w_n1.raw_handle(), net.b_n1.raw_handle(), net.buf_norm.raw_handle()],
-    )
-    nedo_metal.gpu.cmd_push_u32(mut c8, nv)
-    nedo_metal.gpu.cmd_push_f32(mut c8, LAYERNORM_EPS)
-    cmds.push(c8)
+    let c8 = nedo_metal.gpu.cmd_compute(net.p_layernorm, nv * 32u32, 256u32)
+    nedo_metal.gpu.cmd_bind(mut c8, net.buf_h1)?
+    nedo_metal.gpu.cmd_bind(mut c8, net.w_n1)?
+    nedo_metal.gpu.cmd_bind(mut c8, net.b_n1)?
+    nedo_metal.gpu.cmd_bind(mut c8, net.buf_norm)?
+    nedo_metal.gpu.cmd_push_u32(mut c8, nv)?
+    nedo_metal.gpu.cmd_push_f32(mut c8, LAYERNORM_EPS)?
+    cmds.push(move c8)
 
     // 9: neighbor mean -> buf_nb
-    let c9 = nedo_metal.gpu.cmd_compute(
-        net.p_neighbor_mean,
-        nv * 96u32,
-        128u32,
-        [net.buf_norm.raw_handle(), indices.raw_handle(), degree.raw_handle(), net.buf_nb.raw_handle()],
-    )
-    nedo_metal.gpu.cmd_push_u32(mut c9, nv)
-    nedo_metal.gpu.cmd_push_u32(mut c9, max_deg)
-    cmds.push(c9)
+    let c9 = nedo_metal.gpu.cmd_compute(net.p_neighbor_mean, nv * 96u32, 128u32)
+    nedo_metal.gpu.cmd_bind(mut c9, net.buf_norm)?
+    nedo_metal.gpu.cmd_bind(mut c9, indices)?
+    nedo_metal.gpu.cmd_bind(mut c9, degree)?
+    nedo_metal.gpu.cmd_bind(mut c9, net.buf_nb)?
+    nedo_metal.gpu.cmd_push_u32(mut c9, nv)?
+    nedo_metal.gpu.cmd_push_u32(mut c9, max_deg)?
+    cmds.push(move c9)
 
     // 10: projection(buf_nb) + buf_h1 -> buf_h0
-    push_fp32_linear(mut cmds, net.p_linear, net.buf_nb, net.w_proj, net.b_proj, net.buf_h1, net.buf_h0, nv, 96u32, 96u32, 0u32, 1u32)
+    push_fp32_linear(mut cmds, net.p_linear, net.buf_nb, net.w_proj, net.b_proj, net.buf_h1, net.buf_h0, nv, 96u32, 96u32, 0u32, 1u32)?
 
     // 11: norm2(buf_h0) -> buf_norm
-    let c11 = nedo_metal.gpu.cmd_compute(
-        net.p_layernorm,
-        nv * 32u32,
-        256u32,
-        [net.buf_h0.raw_handle(), net.w_n2.raw_handle(), net.b_n2.raw_handle(), net.buf_norm.raw_handle()],
-    )
-    nedo_metal.gpu.cmd_push_u32(mut c11, nv)
-    nedo_metal.gpu.cmd_push_f32(mut c11, LAYERNORM_EPS)
-    cmds.push(c11)
+    let c11 = nedo_metal.gpu.cmd_compute(net.p_layernorm, nv * 32u32, 256u32)
+    nedo_metal.gpu.cmd_bind(mut c11, net.buf_h0)?
+    nedo_metal.gpu.cmd_bind(mut c11, net.w_n2)?
+    nedo_metal.gpu.cmd_bind(mut c11, net.b_n2)?
+    nedo_metal.gpu.cmd_bind(mut c11, net.buf_norm)?
+    nedo_metal.gpu.cmd_push_u32(mut c11, nv)?
+    nedo_metal.gpu.cmd_push_f32(mut c11, LAYERNORM_EPS)?
+    cmds.push(move c11)
 
     // 12-13: mlp (96 -> 384 GELU -> 96 + skip buf_h0 -> buf_h1)
-    push_fp32_linear(mut cmds, net.p_linear, net.buf_norm, net.w_mlp0, net.b_mlp0, net.buf_mlp, net.buf_mlp, nv, 96u32, 384u32, 2u32, 0u32)
-    push_fp32_linear(mut cmds, net.p_linear, net.buf_mlp, net.w_mlp2, net.b_mlp2, net.buf_h0, net.buf_h1, nv, 384u32, 96u32, 0u32, 1u32)
+    push_fp32_linear(mut cmds, net.p_linear, net.buf_norm, net.w_mlp0, net.b_mlp0, net.buf_mlp, net.buf_mlp, nv, 96u32, 384u32, 2u32, 0u32)?
+    push_fp32_linear(mut cmds, net.p_linear, net.buf_mlp, net.w_mlp2, net.b_mlp2, net.buf_h0, net.buf_h1, nv, 384u32, 96u32, 0u32, 1u32)?
 
     // 14: output_norm(buf_h1) -> buf_norm
-    let c14 = nedo_metal.gpu.cmd_compute(
-        net.p_layernorm,
-        nv * 32u32,
-        256u32,
-        [net.buf_h1.raw_handle(), net.w_on.raw_handle(), net.b_on.raw_handle(), net.buf_norm.raw_handle()],
-    )
-    nedo_metal.gpu.cmd_push_u32(mut c14, nv)
-    nedo_metal.gpu.cmd_push_f32(mut c14, LAYERNORM_EPS)
-    cmds.push(c14)
+    let c14 = nedo_metal.gpu.cmd_compute(net.p_layernorm, nv * 32u32, 256u32)
+    nedo_metal.gpu.cmd_bind(mut c14, net.buf_h1)?
+    nedo_metal.gpu.cmd_bind(mut c14, net.w_on)?
+    nedo_metal.gpu.cmd_bind(mut c14, net.b_on)?
+    nedo_metal.gpu.cmd_bind(mut c14, net.buf_norm)?
+    nedo_metal.gpu.cmd_push_u32(mut c14, nv)?
+    nedo_metal.gpu.cmd_push_f32(mut c14, LAYERNORM_EPS)?
+    cmds.push(move c14)
 
     // 15-16: direction_head (96 -> 96 SiLU -> 3 tanh)
-    push_fp32_linear(mut cmds, net.p_linear, net.buf_norm, net.w_d0, net.b_d0, net.buf_h0, net.buf_h0, nv, 96u32, 96u32, 1u32, 0u32)
-    push_fp32_linear(mut cmds, net.p_linear, net.buf_h0, net.w_d2, net.b_d2, net.buf_dir, net.buf_dir, nv, 96u32, 3u32, 3u32, 0u32)
+    push_fp32_linear(mut cmds, net.p_linear, net.buf_norm, net.w_d0, net.b_d0, net.buf_h0, net.buf_h0, nv, 96u32, 96u32, 1u32, 0u32)?
+    push_fp32_linear(mut cmds, net.p_linear, net.buf_h0, net.w_d2, net.b_d2, net.buf_dir, net.buf_dir, nv, 96u32, 3u32, 3u32, 0u32)?
 
     // 17-19: pool -> scale_head -> apply_scale
-    let c17 = nedo_metal.gpu.cmd_compute(
-        net.p_pool,
-        96u32,
-        96u32,
-        [net.buf_norm.raw_handle(), net.buf_pooled.raw_handle()],
-    )
-    nedo_metal.gpu.cmd_push_u32(mut c17, nv)
-    cmds.push(c17)
+    let c17 = nedo_metal.gpu.cmd_compute(net.p_pool, 96u32, 96u32)
+    nedo_metal.gpu.cmd_bind(mut c17, net.buf_norm)?
+    nedo_metal.gpu.cmd_bind(mut c17, net.buf_pooled)?
+    nedo_metal.gpu.cmd_push_u32(mut c17, nv)?
+    cmds.push(move c17)
 
-    let c18 = nedo_metal.gpu.cmd_compute_2d(
-        net.p_scale_head,
-        1u32,
-        1u32,
-        96u32,
-        1u32,
-        true,
-        [
-            net.buf_pooled.raw_handle(),
-            net.w_s0.raw_handle(),
-            net.b_s0.raw_handle(),
-            net.w_s2.raw_handle(),
-            net.b_s2.raw_handle(),
-            log_scale.raw_handle(),
-        ],
-    )
-    cmds.push(c18)
+    let c18 = nedo_metal.gpu.cmd_compute_2d(net.p_scale_head, 1u32, 1u32, 96u32, 1u32, true)
+    nedo_metal.gpu.cmd_bind(mut c18, net.buf_pooled)?
+    nedo_metal.gpu.cmd_bind(mut c18, net.w_s0)?
+    nedo_metal.gpu.cmd_bind(mut c18, net.b_s0)?
+    nedo_metal.gpu.cmd_bind(mut c18, net.w_s2)?
+    nedo_metal.gpu.cmd_bind(mut c18, net.b_s2)?
+    nedo_metal.gpu.cmd_bind(mut c18, log_scale)?
+    cmds.push(move c18)
 
-    let c19 = nedo_metal.gpu.cmd_compute(
-        net.p_apply_scale,
-        nv * 3u32,
-        128u32,
-        [net.buf_dir.raw_handle(), log_scale.raw_handle(), net.buf_update.raw_handle()],
-    )
-    nedo_metal.gpu.cmd_push_u32(mut c19, nv)
-    cmds.push(c19)
+    let c19 = nedo_metal.gpu.cmd_compute(net.p_apply_scale, nv * 3u32, 128u32)
+    nedo_metal.gpu.cmd_bind(mut c19, net.buf_dir)?
+    nedo_metal.gpu.cmd_bind(mut c19, log_scale)?
+    nedo_metal.gpu.cmd_bind(mut c19, net.buf_update)?
+    nedo_metal.gpu.cmd_push_u32(mut c19, nv)?
+    cmds.push(move c19)
 }
 
 // ============================================================================
@@ -646,7 +605,8 @@ pub fn GarmentNetwork.create(
     weights: nedo_metal.safetensors.CheckpointWeights,
     num_verts: u64,
 ) -> GarmentNetwork needs { nedo_metal.gpu.Gpu } fails { nedo_metal.gpu.GpuError } {
-    let lib = nedo_metal.gpu.Gpu.compile_library(shader_src, false)?
+    // Safe math (`MTLMathModeSafe`) enabled on all production libraries.
+    let lib = nedo_metal.gpu.Gpu.compile_library(shader_src, true)?
     errdefer nedo_metal.gpu.Gpu.destroy_library(move lib)
 
     let p_rms_peak_blocks = nedo_metal.gpu.Gpu.create_pipeline(lib, "nedo_garment_rms_peak_blocks")?
@@ -956,23 +916,19 @@ priv fn push_garment_gemm(
     in_dim: u32,
     out_dim: u32,
     act_mode: u32,
-) {
+) fails { nedo_metal.gpu.GpuError } {
     let tiles_x = div_ceil_u32(out_dim, 64u32)
     let tiles_y = div_ceil_u32(n_rows, 32u32)
-    let dc = nedo_metal.gpu.cmd_compute_2d(
-        pipe,
-        tiles_x,
-        tiles_y,
-        32u32,
-        4u32,
-        true,
-        [x.raw_handle(), w.raw_handle(), b.raw_handle(), y.raw_handle()],
-    )
-    nedo_metal.gpu.cmd_push_u32(mut dc, n_rows)
-    nedo_metal.gpu.cmd_push_u32(mut dc, in_dim)
-    nedo_metal.gpu.cmd_push_u32(mut dc, out_dim)
-    nedo_metal.gpu.cmd_push_u32(mut dc, act_mode)
-    cmds.push(dc)
+    let dc = nedo_metal.gpu.cmd_compute_2d(pipe, tiles_x, tiles_y, 32u32, 4u32, true)
+    nedo_metal.gpu.cmd_bind(mut dc, x)?
+    nedo_metal.gpu.cmd_bind(mut dc, w)?
+    nedo_metal.gpu.cmd_bind(mut dc, b)?
+    nedo_metal.gpu.cmd_bind(mut dc, y)?
+    nedo_metal.gpu.cmd_push_u32(mut dc, n_rows)?
+    nedo_metal.gpu.cmd_push_u32(mut dc, in_dim)?
+    nedo_metal.gpu.cmd_push_u32(mut dc, out_dim)?
+    nedo_metal.gpu.cmd_push_u32(mut dc, act_mode)?
+    cmds.push(move dc)
 }
 
 priv fn push_garment_norm(
@@ -987,18 +943,19 @@ priv fn push_garment_norm(
     nv: u32,
     add_skip: u32,
     save_res: u32,
-) {
-    let dc = nedo_metal.gpu.cmd_compute(
-        pipe,
-        nv * 32u32,
-        256u32,
-        [x.raw_handle(), skip.raw_handle(), w.raw_handle(), b.raw_handle(), norm_out.raw_handle(), res_out.raw_handle()],
-    )
-    nedo_metal.gpu.cmd_push_u32(mut dc, nv)
-    nedo_metal.gpu.cmd_push_u32(mut dc, add_skip)
-    nedo_metal.gpu.cmd_push_u32(mut dc, save_res)
-    nedo_metal.gpu.cmd_push_f32(mut dc, LAYERNORM_EPS)
-    cmds.push(dc)
+) fails { nedo_metal.gpu.GpuError } {
+    let dc = nedo_metal.gpu.cmd_compute(pipe, nv * 32u32, 256u32)
+    nedo_metal.gpu.cmd_bind(mut dc, x)?
+    nedo_metal.gpu.cmd_bind(mut dc, skip)?
+    nedo_metal.gpu.cmd_bind(mut dc, w)?
+    nedo_metal.gpu.cmd_bind(mut dc, b)?
+    nedo_metal.gpu.cmd_bind(mut dc, norm_out)?
+    nedo_metal.gpu.cmd_bind(mut dc, res_out)?
+    nedo_metal.gpu.cmd_push_u32(mut dc, nv)?
+    nedo_metal.gpu.cmd_push_u32(mut dc, add_skip)?
+    nedo_metal.gpu.cmd_push_u32(mut dc, save_res)?
+    nedo_metal.gpu.cmd_push_f32(mut dc, LAYERNORM_EPS)?
+    cmds.push(move dc)
 }
 
 // Appends all compute dispatches for one FP16/FP32-acc Garment NeDO forward pass into `cmds`.
@@ -1012,184 +969,132 @@ pub fn GarmentNetwork.encode_forward(
     degree: nedo_metal.gpu.GpuBuf,
     max_deg: u32,
     mut cmds: Vec<nedo_metal.gpu_ffi.DispatchCmd>,
-) {
+) fails { nedo_metal.gpu.GpuError } {
     let nv = net.num_verts.to_u32()
     let num_blocks = div_ceil_u32(nv * 3u32, 256u32)
     let denom_count = (net.num_verts * 3u64).to_f32()
 
     // 1-4: FP32 RMS reduction
-    let c1 = nedo_metal.gpu.cmd_compute_2d(
-        net.p_rms_peak_blocks,
-        num_blocks,
-        1u32,
-        256u32,
-        1u32,
-        true,
-        [grad.raw_handle(), net.buf_raw.raw_handle(), net.buf_blocks.raw_handle()],
-    )
-    nedo_metal.gpu.cmd_push_u32(mut c1, nv)
-    nedo_metal.gpu.cmd_push_u32(mut c1, num_blocks)
-    nedo_metal.gpu.cmd_push_f32(mut c1, denom_count)
-    cmds.push(c1)
+    let c1 = nedo_metal.gpu.cmd_compute_2d(net.p_rms_peak_blocks, num_blocks, 1u32, 256u32, 1u32, true)
+    nedo_metal.gpu.cmd_bind(mut c1, grad)?
+    nedo_metal.gpu.cmd_bind(mut c1, net.buf_raw)?
+    nedo_metal.gpu.cmd_bind(mut c1, net.buf_blocks)?
+    nedo_metal.gpu.cmd_push_u32(mut c1, nv)?
+    nedo_metal.gpu.cmd_push_u32(mut c1, num_blocks)?
+    nedo_metal.gpu.cmd_push_f32(mut c1, denom_count)?
+    cmds.push(move c1)
 
-    let c2 = nedo_metal.gpu.cmd_compute_2d(
-        net.p_rms_peak_finish,
-        1u32,
-        1u32,
-        256u32,
-        1u32,
-        true,
-        [net.buf_blocks.raw_handle(), net.buf_scalars.raw_handle()],
-    )
-    nedo_metal.gpu.cmd_push_u32(mut c2, nv)
-    nedo_metal.gpu.cmd_push_u32(mut c2, num_blocks)
-    nedo_metal.gpu.cmd_push_f32(mut c2, denom_count)
-    cmds.push(c2)
+    let c2 = nedo_metal.gpu.cmd_compute_2d(net.p_rms_peak_finish, 1u32, 1u32, 256u32, 1u32, true)
+    nedo_metal.gpu.cmd_bind(mut c2, net.buf_blocks)?
+    nedo_metal.gpu.cmd_bind(mut c2, net.buf_scalars)?
+    nedo_metal.gpu.cmd_push_u32(mut c2, nv)?
+    nedo_metal.gpu.cmd_push_u32(mut c2, num_blocks)?
+    nedo_metal.gpu.cmd_push_f32(mut c2, denom_count)?
+    cmds.push(move c2)
 
-    let c3 = nedo_metal.gpu.cmd_compute_2d(
-        net.p_rms_sq_blocks,
-        num_blocks,
-        1u32,
-        256u32,
-        1u32,
-        true,
-        [net.buf_raw.raw_handle(), net.buf_scalars.raw_handle(), net.buf_blocks.raw_handle()],
-    )
-    nedo_metal.gpu.cmd_push_u32(mut c3, nv)
-    nedo_metal.gpu.cmd_push_u32(mut c3, num_blocks)
-    nedo_metal.gpu.cmd_push_f32(mut c3, denom_count)
-    cmds.push(c3)
+    let c3 = nedo_metal.gpu.cmd_compute_2d(net.p_rms_sq_blocks, num_blocks, 1u32, 256u32, 1u32, true)
+    nedo_metal.gpu.cmd_bind(mut c3, net.buf_raw)?
+    nedo_metal.gpu.cmd_bind(mut c3, net.buf_scalars)?
+    nedo_metal.gpu.cmd_bind(mut c3, net.buf_blocks)?
+    nedo_metal.gpu.cmd_push_u32(mut c3, nv)?
+    nedo_metal.gpu.cmd_push_u32(mut c3, num_blocks)?
+    nedo_metal.gpu.cmd_push_f32(mut c3, denom_count)?
+    cmds.push(move c3)
 
-    let c4 = nedo_metal.gpu.cmd_compute_2d(
-        net.p_rms_finish,
-        1u32,
-        1u32,
-        256u32,
-        1u32,
-        true,
-        [net.buf_blocks.raw_handle(), net.buf_scalars.raw_handle()],
-    )
-    nedo_metal.gpu.cmd_push_u32(mut c4, nv)
-    nedo_metal.gpu.cmd_push_u32(mut c4, num_blocks)
-    nedo_metal.gpu.cmd_push_f32(mut c4, denom_count)
-    cmds.push(c4)
+    let c4 = nedo_metal.gpu.cmd_compute_2d(net.p_rms_finish, 1u32, 1u32, 256u32, 1u32, true)
+    nedo_metal.gpu.cmd_bind(mut c4, net.buf_blocks)?
+    nedo_metal.gpu.cmd_bind(mut c4, net.buf_scalars)?
+    nedo_metal.gpu.cmd_push_u32(mut c4, nv)?
+    nedo_metal.gpu.cmd_push_u32(mut c4, num_blocks)?
+    nedo_metal.gpu.cmd_push_f32(mut c4, denom_count)?
+    cmds.push(move c4)
 
     // 5: FP32 -> FP16 features [N, 9]
-    let c5 = nedo_metal.gpu.cmd_compute(
-        net.p_make_feat,
-        nv,
-        128u32,
-        [
-            net.buf_raw.raw_handle(),
-            prev_grad.raw_handle(),
-            prev_update.raw_handle(),
-            log_scale.raw_handle(),
-            net.buf_scalars.raw_handle(),
-            net.buf_feat.raw_handle(),
-        ],
-    )
-    nedo_metal.gpu.cmd_push_u32(mut c5, nv)
-    cmds.push(c5)
+    let c5 = nedo_metal.gpu.cmd_compute(net.p_make_feat, nv, 128u32)
+    nedo_metal.gpu.cmd_bind(mut c5, net.buf_raw)?
+    nedo_metal.gpu.cmd_bind(mut c5, prev_grad)?
+    nedo_metal.gpu.cmd_bind(mut c5, prev_update)?
+    nedo_metal.gpu.cmd_bind(mut c5, log_scale)?
+    nedo_metal.gpu.cmd_bind(mut c5, net.buf_scalars)?
+    nedo_metal.gpu.cmd_bind(mut c5, net.buf_feat)?
+    nedo_metal.gpu.cmd_push_u32(mut c5, nv)?
+    cmds.push(move c5)
 
     // 6-7: input_encoder (9 -> 96 SiLU -> 96)
-    push_garment_gemm(mut cmds, net.p_gemm, net.buf_feat, net.w_in0, net.b_in0, net.buf_h0, nv, 9u32, 96u32, 1u32)
-    push_garment_gemm(mut cmds, net.p_gemm, net.buf_h0, net.w_in2, net.b_in2, net.buf_h1, nv, 96u32, 96u32, 0u32)
+    push_garment_gemm(mut cmds, net.p_gemm, net.buf_feat, net.w_in0, net.b_in0, net.buf_h0, nv, 9u32, 96u32, 1u32)?
+    push_garment_gemm(mut cmds, net.p_gemm, net.buf_h0, net.w_in2, net.b_in2, net.buf_h1, nv, 96u32, 96u32, 0u32)?
 
     // 8: norm1(buf_h1) -> buf_norm
-    push_garment_norm(mut cmds, net.p_norm, net.buf_h1, net.buf_h1, net.w_n1, net.b_n1, net.buf_norm, net.buf_res, nv, 0u32, 0u32)
+    push_garment_norm(mut cmds, net.p_norm, net.buf_h1, net.buf_h1, net.w_n1, net.b_n1, net.buf_norm, net.buf_res, nv, 0u32, 0u32)?
 
     // 9: 8-part FP16 neighbor mean -> buf_nb
-    let c9 = nedo_metal.gpu.cmd_compute(
-        net.p_neighbor_mean,
-        nv * 24u32,
-        128u32,
-        [net.buf_norm.raw_handle(), indices.raw_handle(), degree.raw_handle(), net.buf_nb.raw_handle()],
-    )
-    nedo_metal.gpu.cmd_push_u32(mut c9, nv)
-    nedo_metal.gpu.cmd_push_u32(mut c9, max_deg)
-    cmds.push(c9)
+    let c9 = nedo_metal.gpu.cmd_compute(net.p_neighbor_mean, nv * 24u32, 128u32)
+    nedo_metal.gpu.cmd_bind(mut c9, net.buf_norm)?
+    nedo_metal.gpu.cmd_bind(mut c9, indices)?
+    nedo_metal.gpu.cmd_bind(mut c9, degree)?
+    nedo_metal.gpu.cmd_bind(mut c9, net.buf_nb)?
+    nedo_metal.gpu.cmd_push_u32(mut c9, nv)?
+    nedo_metal.gpu.cmd_push_u32(mut c9, max_deg)?
+    cmds.push(move c9)
 
     // 10: projection(buf_nb) -> buf_h0
-    push_garment_gemm(mut cmds, net.p_gemm, net.buf_nb, net.w_proj, net.b_proj, net.buf_h0, nv, 96u32, 96u32, 0u32)
+    push_garment_gemm(mut cmds, net.p_gemm, net.buf_nb, net.w_proj, net.b_proj, net.buf_h0, nv, 96u32, 96u32, 0u32)?
 
-    // 11: fused skip + save residual + norm2: z, residual = _norm(proj, norm2, skip=h1, save=true)
-    push_garment_norm(mut cmds, net.p_norm, net.buf_h0, net.buf_h1, net.w_n2, net.b_n2, net.buf_norm, net.buf_res, nv, 1u32, 1u32)
+    // 11: fused skip + save residual + norm2
+    push_garment_norm(mut cmds, net.p_norm, net.buf_h0, net.buf_h1, net.w_n2, net.b_n2, net.buf_norm, net.buf_res, nv, 1u32, 1u32)?
 
     // 12-13: mlp (96 -> 384 GELU -> 96)
-    push_garment_gemm(mut cmds, net.p_gemm, net.buf_norm, net.w_mlp0, net.b_mlp0, net.buf_mlp, nv, 96u32, 384u32, 2u32)
-    push_garment_gemm(mut cmds, net.p_gemm, net.buf_mlp, net.w_mlp2, net.b_mlp2, net.buf_h0, nv, 384u32, 96u32, 0u32)
+    push_garment_gemm(mut cmds, net.p_gemm, net.buf_norm, net.w_mlp0, net.b_mlp0, net.buf_mlp, nv, 96u32, 384u32, 2u32)?
+    push_garment_gemm(mut cmds, net.p_gemm, net.buf_mlp, net.w_mlp2, net.b_mlp2, net.buf_h0, nv, 384u32, 96u32, 0u32)?
 
-    // 14: fused skip + output_norm: hidden = _norm(mlp_out, output_norm, skip=buf_res, save=false) -> buf_norm
-    push_garment_norm(mut cmds, net.p_norm, net.buf_h0, net.buf_res, net.w_on, net.b_on, net.buf_norm, net.buf_res, nv, 1u32, 0u32)
+    // 14: fused skip + output_norm
+    push_garment_norm(mut cmds, net.p_norm, net.buf_h0, net.buf_res, net.w_on, net.b_on, net.buf_norm, net.buf_res, nv, 1u32, 0u32)?
 
     // 15-16: direction_head (96 -> 96 SiLU -> 3 tanh)
-    push_garment_gemm(mut cmds, net.p_gemm, net.buf_norm, net.w_d0, net.b_d0, net.buf_h0, nv, 96u32, 96u32, 1u32)
-    push_garment_gemm(mut cmds, net.p_gemm, net.buf_h0, net.w_d2, net.b_d2, net.buf_dir, nv, 96u32, 3u32, 3u32)
+    push_garment_gemm(mut cmds, net.p_gemm, net.buf_norm, net.w_d0, net.b_d0, net.buf_h0, nv, 96u32, 96u32, 1u32)?
+    push_garment_gemm(mut cmds, net.p_gemm, net.buf_h0, net.w_d2, net.b_d2, net.buf_dir, nv, 96u32, 3u32, 3u32)?
 
     // 17: global pool (exact MLX two-pass for N >= 8192, direct FP32 mean for N < 8192)
     if net.num_verts >= 8192u64 {
-        let p1 = nedo_metal.gpu.cmd_compute(
-            net.p_pool_rows,
-            1024u32 * 24u32,
-            128u32,
-            [net.buf_norm.raw_handle(), net.buf_pool_partial.raw_handle()],
-        )
-        nedo_metal.gpu.cmd_push_u32(mut p1, nv)
-        cmds.push(p1)
+        let p1 = nedo_metal.gpu.cmd_compute(net.p_pool_rows, 1024u32 * 24u32, 128u32)
+        nedo_metal.gpu.cmd_bind(mut p1, net.buf_norm)?
+        nedo_metal.gpu.cmd_bind(mut p1, net.buf_pool_partial)?
+        nedo_metal.gpu.cmd_push_u32(mut p1, nv)?
+        cmds.push(move p1)
 
-        let p2 = nedo_metal.gpu.cmd_compute(
-            net.p_pool_blocks,
-            32u32 * 96u32 * 32u32,
-            128u32,
-            [net.buf_pool_partial.raw_handle(), net.buf_pool_blocks.raw_handle()],
-        )
-        cmds.push(p2)
+        let p2 = nedo_metal.gpu.cmd_compute(net.p_pool_blocks, 32u32 * 96u32 * 32u32, 128u32)
+        nedo_metal.gpu.cmd_bind(mut p2, net.buf_pool_partial)?
+        nedo_metal.gpu.cmd_bind(mut p2, net.buf_pool_blocks)?
+        cmds.push(move p2)
 
-        let p3 = nedo_metal.gpu.cmd_compute(
-            net.p_pool_finish,
-            96u32,
-            96u32,
-            [net.buf_pool_blocks.raw_handle(), net.buf_pooled.raw_handle()],
-        )
-        nedo_metal.gpu.cmd_push_u32(mut p3, nv)
-        cmds.push(p3)
+        let p3 = nedo_metal.gpu.cmd_compute(net.p_pool_finish, 96u32, 96u32)
+        nedo_metal.gpu.cmd_bind(mut p3, net.buf_pool_blocks)?
+        nedo_metal.gpu.cmd_bind(mut p3, net.buf_pooled)?
+        nedo_metal.gpu.cmd_push_u32(mut p3, nv)?
+        cmds.push(move p3)
     } else {
-        let ps = nedo_metal.gpu.cmd_compute(
-            net.p_pool_small,
-            96u32,
-            96u32,
-            [net.buf_norm.raw_handle(), net.buf_pooled.raw_handle()],
-        )
-        nedo_metal.gpu.cmd_push_u32(mut ps, nv)
-        cmds.push(ps)
+        let ps = nedo_metal.gpu.cmd_compute(net.p_pool_small, 96u32, 96u32)
+        nedo_metal.gpu.cmd_bind(mut ps, net.buf_norm)?
+        nedo_metal.gpu.cmd_bind(mut ps, net.buf_pooled)?
+        nedo_metal.gpu.cmd_push_u32(mut ps, nv)?
+        cmds.push(move ps)
     }
 
     // 18: FP32 scale_head
-    let cs = nedo_metal.gpu.cmd_compute_2d(
-        net.p_scale_head,
-        1u32,
-        1u32,
-        96u32,
-        1u32,
-        true,
-        [
-            net.buf_pooled.raw_handle(),
-            net.w_s0.raw_handle(),
-            net.b_s0.raw_handle(),
-            net.w_s2.raw_handle(),
-            net.b_s2.raw_handle(),
-            log_scale.raw_handle(),
-        ],
-    )
-    cmds.push(cs)
+    let cs = nedo_metal.gpu.cmd_compute_2d(net.p_scale_head, 1u32, 1u32, 96u32, 1u32, true)
+    nedo_metal.gpu.cmd_bind(mut cs, net.buf_pooled)?
+    nedo_metal.gpu.cmd_bind(mut cs, net.w_s0)?
+    nedo_metal.gpu.cmd_bind(mut cs, net.b_s0)?
+    nedo_metal.gpu.cmd_bind(mut cs, net.w_s2)?
+    nedo_metal.gpu.cmd_bind(mut cs, net.b_s2)?
+    nedo_metal.gpu.cmd_bind(mut cs, log_scale)?
+    cmds.push(move cs)
 
     // 19: apply FP32 exp(log_scale) * float(direction) -> buf_update
-    let ca = nedo_metal.gpu.cmd_compute(
-        net.p_apply_scale,
-        nv * 3u32,
-        128u32,
-        [net.buf_dir.raw_handle(), log_scale.raw_handle(), net.buf_update.raw_handle()],
-    )
-    nedo_metal.gpu.cmd_push_u32(mut ca, nv)
-    cmds.push(ca)
+    let ca = nedo_metal.gpu.cmd_compute(net.p_apply_scale, nv * 3u32, 128u32)
+    nedo_metal.gpu.cmd_bind(mut ca, net.buf_dir)?
+    nedo_metal.gpu.cmd_bind(mut ca, log_scale)?
+    nedo_metal.gpu.cmd_bind(mut ca, net.buf_update)?
+    nedo_metal.gpu.cmd_push_u32(mut ca, nv)?
+    cmds.push(move ca)
 }

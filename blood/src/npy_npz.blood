@@ -271,6 +271,18 @@ priv fn encode_npy_header(descr: str, shape: [u64]) -> Vec<u8> {
     out.into_vec()
 }
 
+pub fn encode_npy_f32_header(shape: [u64]) -> Vec<u8> {
+    encode_npy_header("<f4", shape)
+}
+
+pub fn encode_f32_slice_le(values: [f32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(values.len() * 4u64)
+    for v in values {
+        out.push_u32_le(v.to_bits())
+    }
+    out.into_vec()
+}
+
 pub fn encode_npy_f32(shape: [u64], values: [f32]) -> Vec<u8> {
     let header = encode_npy_header("<f4", shape)
     let out = std.bytes.Bytes.with_capacity(header.len() + values.len() * 4u64)
@@ -528,12 +540,18 @@ pub fn fetch_two_layers(dir: str) needs { std.sys.Fs, std.sys.Process } fails { 
         return
     }
     std.sys.Fs.make_dir_all(dir)?
-    let tmp_dir = "$dir.tmp_fetch"
+    let (pid, nonce) = std.sys.Fs.temp_seed("fetch")
+    let tmp_dir = "${dir}.tmp_fetch_${pid}_${nonce}"
     std.sys.Fs.make_dir_all(tmp_dir)?
-    let script = "/usr/bin/curl -fLsS --connect-timeout 30 '$TWO_LAYERS_URL' | /usr/bin/tar -xOqf - nedo-examples.zip | /usr/bin/tar -xqf - -C '$tmp_dir' nedo-examples/two-layers/garment.npz nedo-examples/two-layers/body.npz"
+    defer cleanup_tree_quiet(tmp_dir)
+
+    // Constant shell script receiving URL and destination via positional parameters $1/$2 (no shell interpolation).
     let cmd = std.sys.command("/bin/sh")
     cmd.args.push("-c")
-    cmd.args.push(script)
+    cmd.args.push("/usr/bin/curl -fLsS --connect-timeout 30 \"$1\" | /usr/bin/tar -xOqf - nedo-examples.zip | /usr/bin/tar -xqf - -C \"$2\" nedo-examples/two-layers/garment.npz nedo-examples/two-layers/body.npz")
+    cmd.args.push("_")
+    cmd.args.push(TWO_LAYERS_URL.clone())
+    cmd.args.push(tmp_dir.clone())
     let _ = std.sys.Process.run(cmd) catch {
         std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
         std.sys.Nonzero { .. } => fail DataError.FetchFailed { message: "failed downloading two-layers scene via curl/tar" }
@@ -543,6 +561,15 @@ pub fn fetch_two_layers(dir: str) needs { std.sys.Fs, std.sys.Process } fails { 
     let _ = std.sys.Fs.copy_file(extracted_g, g_path)?
     let _ = std.sys.Fs.copy_file(extracted_b, b_path)?
     verify_two_layers_files(dir)?
+}
+
+priv fn cleanup_tree_quiet(path: str) needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return
+    }
+    std.sys.Fs.remove_tree(path) catch {
+        std.sys.IoError { .. } => return
+    }
 }
 
 priv fn npz_entry_npy(map: Map<str, Vec<u8>>, key: str) -> NpyArray fails { DataError } {

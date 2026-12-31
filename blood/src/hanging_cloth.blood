@@ -482,50 +482,37 @@ pub fn simulate_hanging_cloth(
         // Batch ALL `iterations` (e.g. 30) into ONE Metal command buffer!
         cmds.clear()
         for _ in 0u64..iterations {
-            let cv = nedo_metal.gpu.cmd_compute(
-                p_vert,
-                nv32,
-                128u32,
-                [b_x.raw_handle(), b_inertial.raw_handle(), b_mass.raw_handle(), b_base_grad.raw_handle()],
-            )
-            nedo_metal.gpu.cmd_push_i32(mut cv, nv32.to_i32())
-            cmds.push(cv)
+            let cv = nedo_metal.gpu.cmd_compute(p_vert, nv32, 128u32)
+            nedo_metal.gpu.cmd_bind(mut cv, b_x)?
+            nedo_metal.gpu.cmd_bind(mut cv, b_inertial)?
+            nedo_metal.gpu.cmd_bind(mut cv, b_mass)?
+            nedo_metal.gpu.cmd_bind(mut cv, b_base_grad)?
+            nedo_metal.gpu.cmd_push_i32(mut cv, nv32.to_i32())?
+            cmds.push(move cv)
 
-            let ce = nedo_metal.gpu.cmd_compute(
-                p_elastic,
-                erows32,
-                128u32,
-                [
-                    b_x.raw_handle(),
-                    b_faces.raw_handle(),
-                    b_hinges.raw_handle(),
-                    b_dm.raw_handle(),
-                    b_area.raw_handle(),
-                    b_bweight.raw_handle(),
-                    b_terms.raw_handle(),
-                ],
-            )
-            nedo_metal.gpu.cmd_push_i32(mut ce, nf32.to_i32())
-            nedo_metal.gpu.cmd_push_i32(mut ce, nh32.to_i32())
-            nedo_metal.gpu.cmd_push_f32(mut ce, HANGING_MU)
-            nedo_metal.gpu.cmd_push_f32(mut ce, HANGING_BULK)
-            nedo_metal.gpu.cmd_push_f32(mut ce, HANGING_SLOPE)
-            cmds.push(ce)
+            let ce = nedo_metal.gpu.cmd_compute(p_elastic, erows32, 128u32)
+            nedo_metal.gpu.cmd_bind(mut ce, b_x)?
+            nedo_metal.gpu.cmd_bind(mut ce, b_faces)?
+            nedo_metal.gpu.cmd_bind(mut ce, b_hinges)?
+            nedo_metal.gpu.cmd_bind(mut ce, b_dm)?
+            nedo_metal.gpu.cmd_bind(mut ce, b_area)?
+            nedo_metal.gpu.cmd_bind(mut ce, b_bweight)?
+            nedo_metal.gpu.cmd_bind(mut ce, b_terms)?
+            nedo_metal.gpu.cmd_push_i32(mut ce, nf32.to_i32())?
+            nedo_metal.gpu.cmd_push_i32(mut ce, nh32.to_i32())?
+            nedo_metal.gpu.cmd_push_f32(mut ce, HANGING_MU)?
+            nedo_metal.gpu.cmd_push_f32(mut ce, HANGING_BULK)?
+            nedo_metal.gpu.cmd_push_f32(mut ce, HANGING_SLOPE)?
+            cmds.push(move ce)
 
-            let cg = nedo_metal.gpu.cmd_compute(
-                p_gather,
-                nv32,
-                128u32,
-                [
-                    b_base_grad.raw_handle(),
-                    b_terms.raw_handle(),
-                    b_offsets.raw_handle(),
-                    b_corners.raw_handle(),
-                    b_grad.raw_handle(),
-                ],
-            )
-            nedo_metal.gpu.cmd_push_i32(mut cg, nv32.to_i32())
-            cmds.push(cg)
+            let cg = nedo_metal.gpu.cmd_compute(p_gather, nv32, 128u32)
+            nedo_metal.gpu.cmd_bind(mut cg, b_base_grad)?
+            nedo_metal.gpu.cmd_bind(mut cg, b_terms)?
+            nedo_metal.gpu.cmd_bind(mut cg, b_offsets)?
+            nedo_metal.gpu.cmd_bind(mut cg, b_corners)?
+            nedo_metal.gpu.cmd_bind(mut cg, b_grad)?
+            nedo_metal.gpu.cmd_push_i32(mut cg, nv32.to_i32())?
+            cmds.push(move cg)
 
             net.encode_forward(
                 b_grad,
@@ -537,24 +524,18 @@ pub fn simulate_hanging_cloth(
                 b_degree,
                 max_deg,
                 mut cmds,
-            )
+            )?
 
-            let cu = nedo_metal.gpu.cmd_compute(
-                net.p_hanging_apply,
-                nv32 * 3u32,
-                128u32,
-                [
-                    b_x.raw_handle(),
-                    b_rest.raw_handle(),
-                    net.buf_update.raw_handle(),
-                    net.buf_raw.raw_handle(),
-                    b_pinned.raw_handle(),
-                    b_prev_grad.raw_handle(),
-                    b_prev_upd.raw_handle(),
-                ],
-            )
-            nedo_metal.gpu.cmd_push_u32(mut cu, nv32)
-            cmds.push(cu)
+            let cu = nedo_metal.gpu.cmd_compute(net.p_hanging_apply, nv32 * 3u32, 128u32)
+            nedo_metal.gpu.cmd_bind(mut cu, b_x)?
+            nedo_metal.gpu.cmd_bind(mut cu, b_rest)?
+            nedo_metal.gpu.cmd_bind(mut cu, net.buf_update)?
+            nedo_metal.gpu.cmd_bind(mut cu, net.buf_raw)?
+            nedo_metal.gpu.cmd_bind(mut cu, b_pinned)?
+            nedo_metal.gpu.cmd_bind(mut cu, b_prev_grad)?
+            nedo_metal.gpu.cmd_bind(mut cu, b_prev_upd)?
+            nedo_metal.gpu.cmd_push_u32(mut cu, nv32)?
+            cmds.push(move cu)
         }
         nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
 

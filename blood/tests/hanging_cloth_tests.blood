@@ -6,38 +6,138 @@ priv fn lcg_next(mut state: u64) -> f32 {
     (u * 2.0f32 - 1.0f32) * 0.1f32
 }
 
-test "stretching_and_bending_gradients_match_finite_differences" {
-    let cloth = nedo_metal.hanging_cloth.make_hanging_cloth(3u64)
-    let x = cloth.rest.clone()
-    let rng: u64 = 128u64
-    for i in 0u64..x.len() {
-        x[i] += lcg_next(mut rng)
-    }
+@target(os: "macos")
+test "metal_and_cpu_stretching_and_bending_gradients_match_finite_differences" {
+    provide { std.sys.Host, nedo_metal.gpu_ffi.MetalBridge, nedo_metal.gpu.MetalGpu } {
+        let cloth = nedo_metal.hanging_cloth.make_hanging_cloth(3u64)
+        let x = cloth.rest.clone()
+        let rng: u64 = 128u64
+        for i in 0u64..x.len() {
+            x[i] += lcg_next(mut rng)
+        }
 
-    let g_stretch = nedo_metal.hanging_cloth.stretching_gradient(x.view_of(), cloth)
-    let g_bend = nedo_metal.hanging_cloth.bending_gradient(x.view_of(), cloth)
+        // Run the actual production Metal elastic gradient kernels (`nedo_device_elastic_gradient`
+        // + `nedo_gather_elastic_gradient`) separately for stretch-only, bend-only, and combined.
+        let el_src = nedo_metal.shaders.load_shader_source("elastic_forces.metal")?
+        let lib = nedo_metal.gpu.Gpu.compile_library(el_src.view_of(), true)?
+        defer nedo_metal.gpu.Gpu.destroy_library(move lib)
+        let p_elastic = nedo_metal.gpu.Gpu.create_pipeline(lib, "nedo_device_elastic_gradient")?
+        defer nedo_metal.gpu.Gpu.destroy_pipeline(move p_elastic)
+        let p_gather = nedo_metal.gpu.Gpu.create_pipeline(lib, "nedo_gather_elastic_gradient")?
+        defer nedo_metal.gpu.Gpu.destroy_pipeline(move p_gather)
 
-    let eps: f32 = 0.001f32
-    let inv_2eps: f32 = 1.0f32 / 0.002f32
-    for idx in 0u64..x.len() {
-        let orig = x[idx]
-        x[idx] = orig + eps
-        let sp = nedo_metal.hanging_cloth.stretching_energy(x.view_of(), cloth)
-        let bp = nedo_metal.hanging_cloth.bending_energy(x.view_of(), cloth)
-        x[idx] = orig - eps
-        let sm = nedo_metal.hanging_cloth.stretching_energy(x.view_of(), cloth)
-        let bm = nedo_metal.hanging_cloth.bending_energy(x.view_of(), cloth)
-        x[idx] = orig
+        let nv = cloth.num_verts
+        let nf = cloth.num_faces
+        let nh = cloth.geom.num_hinges
+        let erows = if nf > nh { nf } else { nh }
 
-        let num_s = (sp - sm) * inv_2eps
-        let diff_s = (g_stretch[idx] - num_s).abs()
-        let tol_s = 8.0e-4f32 + 3.0e-3f32 * num_s.abs()
-        assert diff_s <= tol_s
+        let b_x = nedo_metal.gpu.create_buffer_f32(x.view_of())?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move b_x)
+        let b_faces = nedo_metal.gpu.create_buffer_i32(cloth.faces.view_of())?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move b_faces)
+        let b_hinges = nedo_metal.gpu.create_buffer_i32(cloth.geom.hinges.view_of())?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move b_hinges)
+        let b_dm = nedo_metal.gpu.create_buffer_f32(cloth.geom.dm_inv.view_of())?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move b_dm)
+        let b_area = nedo_metal.gpu.create_buffer_f32(cloth.geom.area.view_of())?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move b_area)
+        let b_bweight = nedo_metal.gpu.create_buffer_f32(cloth.geom.bend_weight.view_of())?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move b_bweight)
+        let zero_bw = Vec.filled<f32>(nh, 0.0f32)
+        let b_bweight_zero = nedo_metal.gpu.create_buffer_f32(zero_bw.view_of())?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move b_bweight_zero)
+        let b_zero_base = nedo_metal.gpu.create_buffer_f32(Vec.filled<f32>(nv * 3u64, 0.0f32).view_of())?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move b_zero_base)
+        let b_terms = nedo_metal.gpu.Gpu.create_buffer(erows * 21u64 * 4u64)?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move b_terms)
+        let b_offsets = nedo_metal.gpu.create_buffer_i32(cloth.geom.gather_offsets.view_of())?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move b_offsets)
+        let b_corners = nedo_metal.gpu.create_buffer_i32(cloth.geom.gather_corners.view_of())?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move b_corners)
+        let b_grad = nedo_metal.gpu.Gpu.create_buffer(nv * 3u64 * 4u64)?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move b_grad)
 
-        let num_b = (bp - bm) * inv_2eps
-        let diff_b = (g_bend[idx] - num_b).abs()
-        let tol_b = 2.0e-6f32 + 3.0e-3f32 * num_b.abs()
-        assert diff_b <= tol_b
+        // 1. Metal stretch-only gradient (zero bend weights)
+        let cmds = Vec.new<nedo_metal.gpu_ffi.DispatchCmd>()
+        let ce_s = nedo_metal.gpu.cmd_compute(p_elastic, erows.to_u32(), 128u32)
+        nedo_metal.gpu.cmd_bind(mut ce_s, b_x)?
+        nedo_metal.gpu.cmd_bind(mut ce_s, b_faces)?
+        nedo_metal.gpu.cmd_bind(mut ce_s, b_hinges)?
+        nedo_metal.gpu.cmd_bind(mut ce_s, b_dm)?
+        nedo_metal.gpu.cmd_bind(mut ce_s, b_area)?
+        nedo_metal.gpu.cmd_bind(mut ce_s, b_bweight_zero)?
+        nedo_metal.gpu.cmd_bind(mut ce_s, b_terms)?
+        nedo_metal.gpu.cmd_push_i32(mut ce_s, nf.to_i32())?
+        nedo_metal.gpu.cmd_push_i32(mut ce_s, nh.to_i32())?
+        nedo_metal.gpu.cmd_push_f32(mut ce_s, nedo_metal.hanging_cloth.HANGING_MU)?
+        nedo_metal.gpu.cmd_push_f32(mut ce_s, nedo_metal.hanging_cloth.HANGING_BULK)?
+        nedo_metal.gpu.cmd_push_f32(mut ce_s, nedo_metal.hanging_cloth.HANGING_SLOPE)?
+        cmds.push(move ce_s)
+
+        let cg_s = nedo_metal.gpu.cmd_compute(p_gather, nv.to_u32(), 128u32)
+        nedo_metal.gpu.cmd_bind(mut cg_s, b_zero_base)?
+        nedo_metal.gpu.cmd_bind(mut cg_s, b_terms)?
+        nedo_metal.gpu.cmd_bind(mut cg_s, b_offsets)?
+        nedo_metal.gpu.cmd_bind(mut cg_s, b_corners)?
+        nedo_metal.gpu.cmd_bind(mut cg_s, b_grad)?
+        nedo_metal.gpu.cmd_push_i32(mut cg_s, nv.to_i32())?
+        cmds.push(move cg_s)
+        nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
+        let metal_stretch = nedo_metal.gpu.download_f32(b_grad, 0u64, nv * 3u64)?
+
+        // 2. Metal bend-only gradient (zero mu/bulk)
+        cmds.clear()
+        let ce_b = nedo_metal.gpu.cmd_compute(p_elastic, erows.to_u32(), 128u32)
+        nedo_metal.gpu.cmd_bind(mut ce_b, b_x)?
+        nedo_metal.gpu.cmd_bind(mut ce_b, b_faces)?
+        nedo_metal.gpu.cmd_bind(mut ce_b, b_hinges)?
+        nedo_metal.gpu.cmd_bind(mut ce_b, b_dm)?
+        nedo_metal.gpu.cmd_bind(mut ce_b, b_area)?
+        nedo_metal.gpu.cmd_bind(mut ce_b, b_bweight)?
+        nedo_metal.gpu.cmd_bind(mut ce_b, b_terms)?
+        nedo_metal.gpu.cmd_push_i32(mut ce_b, nf.to_i32())?
+        nedo_metal.gpu.cmd_push_i32(mut ce_b, nh.to_i32())?
+        nedo_metal.gpu.cmd_push_f32(mut ce_b, 0.0f32)?
+        nedo_metal.gpu.cmd_push_f32(mut ce_b, 0.0f32)?
+        nedo_metal.gpu.cmd_push_f32(mut ce_b, 0.0f32)?
+        cmds.push(move ce_b)
+
+        let cg_b = nedo_metal.gpu.cmd_compute(p_gather, nv.to_u32(), 128u32)
+        nedo_metal.gpu.cmd_bind(mut cg_b, b_zero_base)?
+        nedo_metal.gpu.cmd_bind(mut cg_b, b_terms)?
+        nedo_metal.gpu.cmd_bind(mut cg_b, b_offsets)?
+        nedo_metal.gpu.cmd_bind(mut cg_b, b_corners)?
+        nedo_metal.gpu.cmd_bind(mut cg_b, b_grad)?
+        nedo_metal.gpu.cmd_push_i32(mut cg_b, nv.to_i32())?
+        cmds.push(move cg_b)
+        nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
+        let metal_bend = nedo_metal.gpu.download_f32(b_grad, 0u64, nv * 3u64)?
+
+        let cpu_stretch = nedo_metal.hanging_cloth.stretching_gradient(x.view_of(), cloth)
+        let cpu_bend = nedo_metal.hanging_cloth.bending_gradient(x.view_of(), cloth)
+
+        let eps: f32 = 0.001f32
+        let inv_2eps: f32 = 1.0f32 / 0.002f32
+        for idx in 0u64..x.len() {
+            let orig = x[idx]
+            x[idx] = orig + eps
+            let sp = nedo_metal.hanging_cloth.stretching_energy(x.view_of(), cloth)
+            let bp = nedo_metal.hanging_cloth.bending_energy(x.view_of(), cloth)
+            x[idx] = orig - eps
+            let sm = nedo_metal.hanging_cloth.stretching_energy(x.view_of(), cloth)
+            let bm = nedo_metal.hanging_cloth.bending_energy(x.view_of(), cloth)
+            x[idx] = orig
+
+            let num_s = (sp - sm) * inv_2eps
+            let tol_s = 8.0e-4f32 + 3.0e-3f32 * num_s.abs()
+            assert (metal_stretch[idx] - num_s).abs() <= tol_s
+            assert (metal_stretch[idx] - cpu_stretch[idx]).abs() <= 1.0e-5f32
+
+            let num_b = (bp - bm) * inv_2eps
+            let tol_b = 2.0e-6f32 + 3.0e-3f32 * num_b.abs()
+            assert (metal_bend[idx] - num_b).abs() <= tol_b
+            assert (metal_bend[idx] - cpu_bend[idx]).abs() <= 1.0e-6f32
+        }
     }
 }
 
@@ -63,7 +163,7 @@ test "fake_gpu_network_dispatch_orchestration" {
             defer nedo_metal.gpu.Gpu.destroy_buffer(move b_deg)
 
             let cmds = Vec.new<nedo_metal.gpu_ffi.DispatchCmd>()
-            net.encode_forward(b_grad, b_pg, b_pu, b_ls, b_pin, b_idx, b_deg, 8u32, mut cmds)
+            net.encode_forward(b_grad, b_pg, b_pu, b_ls, b_pin, b_idx, b_deg, 8u32, mut cmds)?
             nedo_metal.gpu.Gpu.submit_batch(cmds.view_of(), true)?
 
             let st = nedo_metal.gpu.FakeGpuInspect.stats()
@@ -80,7 +180,7 @@ test "fake_gpu_network_dispatch_orchestration" {
 }
 
 @target(os: "macos")
-test "hanging_cloth_release_and_fully_pinned_on_metal" {
+test "hanging_cloth_partially_pinned_gpu_path_and_fully_pinned_on_metal" {
     provide { std.sys.Host, nedo_metal.gpu_ffi.MetalBridge, nedo_metal.gpu.MetalGpu } {
         let weights = nedo_metal.safetensors.load_checkpoint(nedo_metal.safetensors.resolve_checkpoint_path())?
         let net_src = nedo_metal.shaders.load_shader_source("network_fp32.metal")?
@@ -106,7 +206,31 @@ test "hanging_cloth_release_and_fully_pinned_on_metal" {
             }
         }
 
-        // 2. Release 5x5 cloth for 4 steps: total mass ~ 0.2, zero pin drift, COM drops
+        // 2. Partially pinned 3x3 mesh (top row + center pinned, 5 free vertices) goes through the
+        // real Metal solver path (NOT the all-pinned CPU short-circuit): pinned vertices stay exact,
+        // free vertices drop under gravity!
+        let partial_cloth = nedo_metal.hanging_cloth.make_hanging_cloth(3u64)
+        partial_cloth.pinned[1u64] = 1u32 // top-center
+        partial_cloth.pinned[4u64] = 1u32 // center vertex
+        let (part_frames, part_dt) = nedo_metal.hanging_cloth.simulate_hanging_cloth(
+            partial_cloth,
+            weights,
+            net_src.view_of(),
+            el_src.view_of(),
+            5u64,
+            30u64,
+        )?
+        let part_metrics = nedo_metal.hanging_cloth.validate_rollout(part_frames.view_of(), partial_cloth, part_dt, 30u64)?
+        assert part_metrics.max_pin_drift_m == 0.0
+        assert part_metrics.final_center_of_mass_y_m < 0.0
+        // Confirm pinned center vertex (4) did not drift while free bottom-center vertex (7) dropped.
+        let last_part = part_frames[5u64]
+        assert last_part[12u64] == partial_cloth.rest[12u64]
+        assert last_part[13u64] == partial_cloth.rest[13u64]
+        assert last_part[14u64] == partial_cloth.rest[14u64]
+        assert last_part[22u64] < partial_cloth.rest[22u64]
+
+        // 3. Release 5x5 cloth for 4 steps: total mass ~ 0.2, zero pin drift, COM drops
         let cloth5 = nedo_metal.hanging_cloth.make_hanging_cloth(5u64)
         let total_mass: f32 = 0.0f32
         for m in cloth5.geom.mass { total_mass += m }

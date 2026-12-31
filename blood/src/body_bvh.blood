@@ -697,24 +697,18 @@ pub fn MetalBodyQuery.run(
     nedo_metal.gpu.upload_f32(q.b_hi, 0u64, bvh.nodes_hi.view_of())?
     nedo_metal.gpu.upload_i32(q.b_hint, 0u64, hint)?
 
-    let dc = nedo_metal.gpu.cmd_compute(
-        q.p_query,
-        q.num_cloth_verts.to_u32(),
-        64u32,
-        [
-            cloth_x_buf.raw_handle(),
-            q.b_body_verts.raw_handle(),
-            q.b_body_faces.raw_handle(),
-            q.b_order.raw_handle(),
-            q.b_lo.raw_handle(),
-            q.b_hi.raw_handle(),
-            q.b_queries.raw_handle(),
-            q.b_hint.raw_handle(),
-            q.b_results.raw_handle(),
-        ],
-    )
-    nedo_metal.gpu.cmd_push_i32(mut dc, q.num_cloth_verts.to_i32())
-    nedo_metal.gpu.cmd_push_i32(mut dc, q.root)
+    let dc = nedo_metal.gpu.cmd_compute(q.p_query, q.num_cloth_verts.to_u32(), 64u32)
+    nedo_metal.gpu.cmd_bind(mut dc, cloth_x_buf)?
+    nedo_metal.gpu.cmd_bind(mut dc, q.b_body_verts)?
+    nedo_metal.gpu.cmd_bind(mut dc, q.b_body_faces)?
+    nedo_metal.gpu.cmd_bind(mut dc, q.b_order)?
+    nedo_metal.gpu.cmd_bind(mut dc, q.b_lo)?
+    nedo_metal.gpu.cmd_bind(mut dc, q.b_hi)?
+    nedo_metal.gpu.cmd_bind(mut dc, q.b_queries)?
+    nedo_metal.gpu.cmd_bind(mut dc, q.b_hint)?
+    nedo_metal.gpu.cmd_bind(mut dc, q.b_results)?
+    nedo_metal.gpu.cmd_push_i32(mut dc, q.num_cloth_verts.to_i32())?
+    nedo_metal.gpu.cmd_push_i32(mut dc, q.root)?
     nedo_metal.gpu.Gpu.submit_batch([dc], true)?
     nedo_metal.gpu.download_f32(q.b_results, 0u64, q.num_cloth_verts * 4u64)?
 }

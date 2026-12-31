@@ -7,11 +7,12 @@ pub enum GpuError {
     PipelineFailed { message: str }
     AllocFailed { size_bytes: u64 }
     TransferFailed { code: i32, message: str }
+    InvalidCommand { message: str }
     SubmitFailed { code: i32, message: str }
 }
 
 // Linear GPU resource handles: Blood's ownership checker enforces explicit destruction
-// and prevents leaks or double-frees at compile time.
+// and prevents leaks or double-frees at compile time. Raw handles stay private to `gpu.blood`.
 pub linear struct GpuLib {
     priv handle: u64
 }
@@ -24,10 +25,6 @@ pub linear struct GpuBuf {
     priv handle: u64
     pub size_bytes: u64
 }
-
-pub fn GpuLib.raw_handle(lib: GpuLib) -> u64 { lib.handle }
-pub fn GpuPipe.raw_handle(pipe: GpuPipe) -> u64 { pipe.handle }
-pub fn GpuBuf.raw_handle(buf: GpuBuf) -> u64 { buf.handle }
 
 pub const OP_COMPUTE: u32 = 0u32
 pub const OP_BLIT_FILL: u32 = 1u32
@@ -96,7 +93,7 @@ pub layer MetalGpu: Gpu needs { nedo_metal.gpu_ffi.MetalBridge } fails { GpuErro
 
     fn destroy_library(move lib: GpuLib) {
         let GpuLib { handle } = move lib
-        nedo_metal.gpu_ffi.MetalBridge.destroy_library(handle)
+        nedo_metal.gpu_ffi.MetalBridge.destroy_library(ctx, handle)
     }
 
     fn create_pipeline(lib: GpuLib, name: str) -> GpuPipe fails { GpuError } {
@@ -110,7 +107,7 @@ pub layer MetalGpu: Gpu needs { nedo_metal.gpu_ffi.MetalBridge } fails { GpuErro
 
     fn destroy_pipeline(move pipe: GpuPipe) {
         let GpuPipe { handle } = move pipe
-        nedo_metal.gpu_ffi.MetalBridge.destroy_pipeline(handle)
+        nedo_metal.gpu_ffi.MetalBridge.destroy_pipeline(ctx, handle)
     }
 
     fn create_buffer(size_bytes: u64) -> GpuBuf fails { GpuError } {
@@ -126,6 +123,7 @@ pub layer MetalGpu: Gpu needs { nedo_metal.gpu_ffi.MetalBridge } fails { GpuErro
 
     fn upload_bytes(buf: GpuBuf, offset: u64, data: [u8]) fails { GpuError } {
         let rc = nedo_metal.gpu_ffi.MetalBridge.upload_buffer(
+            ctx,
             buf.handle,
             std.ffi.CSize.from_u64(offset),
             data,
@@ -137,6 +135,7 @@ pub layer MetalGpu: Gpu needs { nedo_metal.gpu_ffi.MetalBridge } fails { GpuErro
 
     fn download_bytes(buf: GpuBuf, offset: u64, mut out: [u8]) fails { GpuError } {
         let rc = nedo_metal.gpu_ffi.MetalBridge.download_buffer(
+            ctx,
             buf.handle,
             std.ffi.CSize.from_u64(offset),
             mut out,
@@ -147,38 +146,38 @@ pub layer MetalGpu: Gpu needs { nedo_metal.gpu_ffi.MetalBridge } fails { GpuErro
     }
 
     fn upload_f32_direct(buf: GpuBuf, offset: u64, data: [f32]) fails { GpuError } {
-        let rc = nedo_metal.gpu_ffi.MetalBridge.upload_f32(buf.handle, std.ffi.CSize.from_u64(offset), data)
+        let rc = nedo_metal.gpu_ffi.MetalBridge.upload_f32(ctx, buf.handle, std.ffi.CSize.from_u64(offset), data)
         if rc != 0i32 { fail GpuError.TransferFailed { code: rc, message: "upload_f32 failed" } }
     }
 
     fn download_f32_direct(buf: GpuBuf, offset: u64, mut out: [f32]) fails { GpuError } {
-        let rc = nedo_metal.gpu_ffi.MetalBridge.download_f32(buf.handle, std.ffi.CSize.from_u64(offset), mut out)
+        let rc = nedo_metal.gpu_ffi.MetalBridge.download_f32(ctx, buf.handle, std.ffi.CSize.from_u64(offset), mut out)
         if rc != 0i32 { fail GpuError.TransferFailed { code: rc, message: "download_f32 failed" } }
     }
 
     fn upload_i32_direct(buf: GpuBuf, offset: u64, data: [i32]) fails { GpuError } {
-        let rc = nedo_metal.gpu_ffi.MetalBridge.upload_i32(buf.handle, std.ffi.CSize.from_u64(offset), data)
+        let rc = nedo_metal.gpu_ffi.MetalBridge.upload_i32(ctx, buf.handle, std.ffi.CSize.from_u64(offset), data)
         if rc != 0i32 { fail GpuError.TransferFailed { code: rc, message: "upload_i32 failed" } }
     }
 
     fn download_i32_direct(buf: GpuBuf, offset: u64, mut out: [i32]) fails { GpuError } {
-        let rc = nedo_metal.gpu_ffi.MetalBridge.download_i32(buf.handle, std.ffi.CSize.from_u64(offset), mut out)
+        let rc = nedo_metal.gpu_ffi.MetalBridge.download_i32(ctx, buf.handle, std.ffi.CSize.from_u64(offset), mut out)
         if rc != 0i32 { fail GpuError.TransferFailed { code: rc, message: "download_i32 failed" } }
     }
 
     fn upload_u32_direct(buf: GpuBuf, offset: u64, data: [u32]) fails { GpuError } {
-        let rc = nedo_metal.gpu_ffi.MetalBridge.upload_u32(buf.handle, std.ffi.CSize.from_u64(offset), data)
+        let rc = nedo_metal.gpu_ffi.MetalBridge.upload_u32(ctx, buf.handle, std.ffi.CSize.from_u64(offset), data)
         if rc != 0i32 { fail GpuError.TransferFailed { code: rc, message: "upload_u32 failed" } }
     }
 
     fn download_u32_direct(buf: GpuBuf, offset: u64, mut out: [u32]) fails { GpuError } {
-        let rc = nedo_metal.gpu_ffi.MetalBridge.download_u32(buf.handle, std.ffi.CSize.from_u64(offset), mut out)
+        let rc = nedo_metal.gpu_ffi.MetalBridge.download_u32(ctx, buf.handle, std.ffi.CSize.from_u64(offset), mut out)
         if rc != 0i32 { fail GpuError.TransferFailed { code: rc, message: "download_u32 failed" } }
     }
 
     fn destroy_buffer(move buf: GpuBuf) {
         let GpuBuf { handle, size_bytes: _ } = move buf
-        nedo_metal.gpu_ffi.MetalBridge.destroy_buffer(handle)
+        nedo_metal.gpu_ffi.MetalBridge.destroy_buffer(ctx, handle)
     }
 
     fn submit_batch(cmds: [nedo_metal.gpu_ffi.DispatchCmd], wait_complete: bool) fails { GpuError } {
@@ -191,27 +190,16 @@ pub layer MetalGpu: Gpu needs { nedo_metal.gpu_ffi.MetalBridge } fails { GpuErro
     }
 }
 
-// --- DispatchCmd builders & typed uniform / buffer transfer helpers ---
+// --- Safe DispatchCmd builders taking borrowed linear handles (never exposing raw u64 handles) ---
 
-pub fn cmd_compute(
-    pipe: GpuPipe,
-    grid_x: u32,
-    tg_x: u32,
-    bufs: [u64],
-) -> nedo_metal.gpu_ffi.DispatchCmd {
-    let c = nedo_metal.gpu_ffi.DispatchCmd {
-        pipeline: pipe.raw_handle(),
+pub fn cmd_compute(pipe: GpuPipe, grid_x: u32, tg_x: u32) -> nedo_metal.gpu_ffi.DispatchCmd {
+    nedo_metal.gpu_ffi.DispatchCmd {
+        pipeline: pipe.handle,
         op: OP_COMPUTE,
-        num_buffers: bufs.len().to_u32(),
+        num_buffers: 0u32,
         grid_x,
         tg_x,
     }
-    let i: u64 = 0u64
-    while i < bufs.len() && i < 12u64 {
-        c.buffers[i] = bufs[i]
-        i += 1u64
-    }
-    c
 }
 
 pub fn cmd_compute_2d(
@@ -221,33 +209,46 @@ pub fn cmd_compute_2d(
     tg_x: u32,
     tg_y: u32,
     use_threadgroups: bool,
-    bufs: [u64],
 ) -> nedo_metal.gpu_ffi.DispatchCmd {
-    let c = nedo_metal.gpu_ffi.DispatchCmd {
-        pipeline: pipe.raw_handle(),
+    nedo_metal.gpu_ffi.DispatchCmd {
+        pipeline: pipe.handle,
         op: OP_COMPUTE,
-        num_buffers: bufs.len().to_u32(),
+        num_buffers: 0u32,
         grid_x,
         grid_y,
         tg_x,
         tg_y,
         use_threadgroups: if use_threadgroups { 1u32 } else { 0u32 },
     }
-    let i: u64 = 0u64
-    while i < bufs.len() && i < 12u64 {
-        c.buffers[i] = bufs[i]
-        i += 1u64
-    }
-    c
 }
 
-pub fn cmd_blit_fill(buf: GpuBuf, offset: u64, size: u64, byte_val: u8) -> nedo_metal.gpu_ffi.DispatchCmd {
+pub fn cmd_bind(mut c: nedo_metal.gpu_ffi.DispatchCmd, buf: GpuBuf) fails { GpuError } {
+    cmd_bind_offset(mut c, buf, 0u64)?
+}
+
+pub fn cmd_bind_offset(mut c: nedo_metal.gpu_ffi.DispatchCmd, buf: GpuBuf, offset: u64) fails { GpuError } {
+    let idx = c.num_buffers.to_u64()
+    if idx >= 12u64 {
+        fail GpuError.InvalidCommand { message: "compute dispatch exceeds 12-buffer limit" }
+    }
+    if offset > buf.size_bytes {
+        fail GpuError.InvalidCommand { message: "buffer binding offset exceeds buffer size" }
+    }
+    c.buffers[idx] = buf.handle
+    c.offsets[idx] = offset
+    c.num_buffers += 1u32
+}
+
+pub fn cmd_blit_fill(buf: GpuBuf, offset: u64, size: u64, byte_val: u8) -> nedo_metal.gpu_ffi.DispatchCmd fails { GpuError } {
+    if offset > buf.size_bytes || size > buf.size_bytes - offset {
+        fail GpuError.InvalidCommand { message: "blit_fill range exceeds buffer size" }
+    }
     let c = nedo_metal.gpu_ffi.DispatchCmd {
         op: OP_BLIT_FILL,
         blit_size: size,
         fill_byte: byte_val.to_u32(),
     }
-    c.buffers[0u64] = buf.raw_handle()
+    c.buffers[0u64] = buf.handle
     c.offsets[0u64] = offset
     c
 }
@@ -258,35 +259,42 @@ pub fn cmd_blit_copy(
     dst: GpuBuf,
     dst_offset: u64,
     size: u64,
-) -> nedo_metal.gpu_ffi.DispatchCmd {
+) -> nedo_metal.gpu_ffi.DispatchCmd fails { GpuError } {
+    if src_offset > src.size_bytes || size > src.size_bytes - src_offset {
+        fail GpuError.InvalidCommand { message: "blit_copy source range exceeds buffer size" }
+    }
+    if dst_offset > dst.size_bytes || size > dst.size_bytes - dst_offset {
+        fail GpuError.InvalidCommand { message: "blit_copy destination range exceeds buffer size" }
+    }
     let c = nedo_metal.gpu_ffi.DispatchCmd {
         op: OP_BLIT_COPY,
         blit_size: size,
     }
-    c.buffers[0u64] = src.raw_handle()
+    c.buffers[0u64] = src.handle
     c.offsets[0u64] = src_offset
-    c.buffers[1u64] = dst.raw_handle()
+    c.buffers[1u64] = dst.handle
     c.offsets[1u64] = dst_offset
     c
 }
 
-pub fn cmd_push_u32(mut c: nedo_metal.gpu_ffi.DispatchCmd, v: u32) {
+pub fn cmd_push_u32(mut c: nedo_metal.gpu_ffi.DispatchCmd, v: u32) fails { GpuError } {
     let at = c.inline_len.to_u64()
-    if at + 4u64 <= 64u64 {
-        c.inline_bytes[at] = (v & 255u32).to_u8()
-        c.inline_bytes[at + 1u64] = ((v >> 8u32) & 255u32).to_u8()
-        c.inline_bytes[at + 2u64] = ((v >> 16u32) & 255u32).to_u8()
-        c.inline_bytes[at + 3u64] = ((v >> 24u32) & 255u32).to_u8()
-        c.inline_len += 4u32
+    if at + 4u64 > 64u64 {
+        fail GpuError.InvalidCommand { message: "inline uniform payload exceeds 64-byte limit" }
     }
+    c.inline_bytes[at] = (v & 255u32).to_u8()
+    c.inline_bytes[at + 1u64] = ((v >> 8u32) & 255u32).to_u8()
+    c.inline_bytes[at + 2u64] = ((v >> 16u32) & 255u32).to_u8()
+    c.inline_bytes[at + 3u64] = ((v >> 24u32) & 255u32).to_u8()
+    c.inline_len += 4u32
 }
 
-pub fn cmd_push_i32(mut c: nedo_metal.gpu_ffi.DispatchCmd, v: i32) {
-    cmd_push_u32(mut c, v.to_u32())
+pub fn cmd_push_i32(mut c: nedo_metal.gpu_ffi.DispatchCmd, v: i32) fails { GpuError } {
+    cmd_push_u32(mut c, v.to_u32())?
 }
 
-pub fn cmd_push_f32(mut c: nedo_metal.gpu_ffi.DispatchCmd, v: f32) {
-    cmd_push_u32(mut c, v.to_bits())
+pub fn cmd_push_f32(mut c: nedo_metal.gpu_ffi.DispatchCmd, v: f32) fails { GpuError } {
+    cmd_push_u32(mut c, v.to_bits())?
 }
 
 // --- Typed buffer upload / download helpers ---
@@ -374,7 +382,7 @@ pub fn create_buffer_f16_from_f32(xs: [f32]) -> GpuBuf needs { Gpu } fails { Gpu
     buf
 }
 
-// --- FakeGpu in-memory test provider ---
+// --- FakeGpu in-memory test provider (validating live pipeline & buffer handles + bounds) ---
 
 pub struct FakeGpuStats {
     pub live_buffers: u64
@@ -483,7 +491,7 @@ pub layer FakeGpu: Gpu, FakeGpuInspect {
         let res = state.with_mutex { mut s =>
             let maybe = s.buffers.remove(buf.handle)
             let .Some(storage) = move maybe else {
-                return Result.Err(GpuError.TransferFailed { code: -1i32, message: "unknown buffer" })
+                return Result.Err(GpuError.TransferFailed { code: -4i32, message: "unknown or destroyed buffer" })
             }
             if offset > storage.len() || data.len() > storage.len() - offset {
                 s.buffers.insert(buf.handle, move storage)
@@ -501,7 +509,7 @@ pub layer FakeGpu: Gpu, FakeGpuInspect {
     fn download_bytes(buf: GpuBuf, offset: u64, mut out: [u8]) fails { GpuError } {
         let res = state.with_mutex { mut s =>
             let .Some(storage) = s.buffers.get_view(buf.handle) else {
-                return Result.Err(GpuError.TransferFailed { code: -1i32, message: "unknown buffer" })
+                return Result.Err(GpuError.TransferFailed { code: -4i32, message: "unknown or destroyed buffer" })
             }
             if offset > storage.len() || out.len() > storage.len() - offset {
                 return Result.Err(GpuError.TransferFailed { code: -2i32, message: "download out of bounds" })
@@ -519,7 +527,7 @@ pub layer FakeGpu: Gpu, FakeGpuInspect {
         for x in data { bytes.push_u32_le(x.to_bits()) }
         let res = state.with_mutex { mut s =>
             let maybe = s.buffers.remove(buf.handle)
-            let .Some(storage) = move maybe else { return Result.Err(GpuError.TransferFailed { code: -1i32, message: "unknown buffer" }) }
+            let .Some(storage) = move maybe else { return Result.Err(GpuError.TransferFailed { code: -4i32, message: "unknown or destroyed buffer" }) }
             let src = bytes.view_of()
             if offset > storage.len() || src.len() > storage.len() - offset {
                 s.buffers.insert(buf.handle, move storage)
@@ -535,7 +543,7 @@ pub layer FakeGpu: Gpu, FakeGpuInspect {
     fn download_f32_direct(buf: GpuBuf, offset: u64, mut out: [f32]) fails { GpuError } {
         let raw = Vec.filled<u8>(out.len() * 4u64, 0u8)
         let res = state.with_mutex { mut s =>
-            let .Some(storage) = s.buffers.get_view(buf.handle) else { return Result.Err(GpuError.TransferFailed { code: -1i32, message: "unknown buffer" }) }
+            let .Some(storage) = s.buffers.get_view(buf.handle) else { return Result.Err(GpuError.TransferFailed { code: -4i32, message: "unknown or destroyed buffer" }) }
             if offset > storage.len() || raw.len() > storage.len() - offset {
                 return Result.Err(GpuError.TransferFailed { code: -2i32, message: "download out of bounds" })
             }
@@ -552,7 +560,7 @@ pub layer FakeGpu: Gpu, FakeGpuInspect {
         for x in data { bytes.push_u32_le(x.to_u32()) }
         let res = state.with_mutex { mut s =>
             let maybe = s.buffers.remove(buf.handle)
-            let .Some(storage) = move maybe else { return Result.Err(GpuError.TransferFailed { code: -1i32, message: "unknown buffer" }) }
+            let .Some(storage) = move maybe else { return Result.Err(GpuError.TransferFailed { code: -4i32, message: "unknown or destroyed buffer" }) }
             let src = bytes.view_of()
             if offset > storage.len() || src.len() > storage.len() - offset {
                 s.buffers.insert(buf.handle, move storage)
@@ -568,7 +576,7 @@ pub layer FakeGpu: Gpu, FakeGpuInspect {
     fn download_i32_direct(buf: GpuBuf, offset: u64, mut out: [i32]) fails { GpuError } {
         let raw = Vec.filled<u8>(out.len() * 4u64, 0u8)
         let res = state.with_mutex { mut s =>
-            let .Some(storage) = s.buffers.get_view(buf.handle) else { return Result.Err(GpuError.TransferFailed { code: -1i32, message: "unknown buffer" }) }
+            let .Some(storage) = s.buffers.get_view(buf.handle) else { return Result.Err(GpuError.TransferFailed { code: -4i32, message: "unknown or destroyed buffer" }) }
             if offset > storage.len() || raw.len() > storage.len() - offset {
                 return Result.Err(GpuError.TransferFailed { code: -2i32, message: "download out of bounds" })
             }
@@ -585,7 +593,7 @@ pub layer FakeGpu: Gpu, FakeGpuInspect {
         for x in data { bytes.push_u32_le(x) }
         let res = state.with_mutex { mut s =>
             let maybe = s.buffers.remove(buf.handle)
-            let .Some(storage) = move maybe else { return Result.Err(GpuError.TransferFailed { code: -1i32, message: "unknown buffer" }) }
+            let .Some(storage) = move maybe else { return Result.Err(GpuError.TransferFailed { code: -4i32, message: "unknown or destroyed buffer" }) }
             let src = bytes.view_of()
             if offset > storage.len() || src.len() > storage.len() - offset {
                 s.buffers.insert(buf.handle, move storage)
@@ -601,7 +609,7 @@ pub layer FakeGpu: Gpu, FakeGpuInspect {
     fn download_u32_direct(buf: GpuBuf, offset: u64, mut out: [u32]) fails { GpuError } {
         let raw = Vec.filled<u8>(out.len() * 4u64, 0u8)
         let res = state.with_mutex { mut s =>
-            let .Some(storage) = s.buffers.get_view(buf.handle) else { return Result.Err(GpuError.TransferFailed { code: -1i32, message: "unknown buffer" }) }
+            let .Some(storage) = s.buffers.get_view(buf.handle) else { return Result.Err(GpuError.TransferFailed { code: -4i32, message: "unknown or destroyed buffer" }) }
             if offset > storage.len() || raw.len() > storage.len() - offset {
                 return Result.Err(GpuError.TransferFailed { code: -2i32, message: "download out of bounds" })
             }
@@ -622,6 +630,52 @@ pub layer FakeGpu: Gpu, FakeGpuInspect {
 
     fn submit_batch(cmds: [nedo_metal.gpu_ffi.DispatchCmd], _wait_complete: bool) fails { GpuError } {
         let res = state.with_mutex { mut s =>
+            // Validate every command & handle before applying mutations.
+            for c in cmds {
+                if c.op == OP_COMPUTE {
+                    if c.num_buffers > 12u32 {
+                        return Result.Err(GpuError.SubmitFailed { code: -6i32, message: "compute dispatch exceeds 12-buffer limit" })
+                    }
+                    if c.inline_len > 64u32 {
+                        return Result.Err(GpuError.SubmitFailed { code: -7i32, message: "compute dispatch inline payload exceeds 64-byte limit" })
+                    }
+                    if !s.pipes.contains(c.pipeline) {
+                        return Result.Err(GpuError.SubmitFailed { code: -4i32, message: "invalid or destroyed pipeline handle" })
+                    }
+                    for bi in 0u64..c.num_buffers.to_u64() {
+                        let bh = c.buffers[bi]
+                        let .Some(bview) = s.buffers.get_view(bh) else {
+                            return Result.Err(GpuError.SubmitFailed { code: -4i32, message: "invalid or destroyed buffer handle in compute dispatch" })
+                        }
+                        if c.offsets[bi] > bview.len() {
+                            return Result.Err(GpuError.SubmitFailed { code: -2i32, message: "buffer offset out of bounds in compute dispatch" })
+                        }
+                    }
+                } else if c.op == OP_BLIT_FILL {
+                    let .Some(bview) = s.buffers.get_view(c.buffers[0u64]) else {
+                        return Result.Err(GpuError.SubmitFailed { code: -4i32, message: "invalid or destroyed buffer handle in blit_fill" })
+                    }
+                    if c.offsets[0u64] > bview.len() || c.blit_size > bview.len() - c.offsets[0u64] {
+                        return Result.Err(GpuError.SubmitFailed { code: -2i32, message: "blit_fill out of bounds" })
+                    }
+                } else if c.op == OP_BLIT_COPY {
+                    let .Some(sv) = s.buffers.get_view(c.buffers[0u64]) else {
+                        return Result.Err(GpuError.SubmitFailed { code: -4i32, message: "invalid or destroyed source buffer in blit_copy" })
+                    }
+                    let .Some(dv) = s.buffers.get_view(c.buffers[1u64]) else {
+                        return Result.Err(GpuError.SubmitFailed { code: -4i32, message: "invalid or destroyed destination buffer in blit_copy" })
+                    }
+                    if c.offsets[0u64] > sv.len() || c.blit_size > sv.len() - c.offsets[0u64] {
+                        return Result.Err(GpuError.SubmitFailed { code: -2i32, message: "blit_copy src out of bounds" })
+                    }
+                    if c.offsets[1u64] > dv.len() || c.blit_size > dv.len() - c.offsets[1u64] {
+                        return Result.Err(GpuError.SubmitFailed { code: -2i32, message: "blit_copy dst out of bounds" })
+                    }
+                } else {
+                    return Result.Err(GpuError.SubmitFailed { code: -5i32, message: "unknown op" })
+                }
+            }
+
             s.batches_submitted += 1u64
             for c in cmds {
                 if c.op == OP_COMPUTE {
@@ -638,10 +692,6 @@ pub layer FakeGpu: Gpu, FakeGpuInspect {
                     }
                     let off = c.offsets[0u64]
                     let n = c.blit_size
-                    if off > storage.len() || n > storage.len() - off {
-                        s.buffers.insert(c.buffers[0u64], move storage)
-                        return Result.Err(GpuError.SubmitFailed { code: -2i32, message: "fill out of bounds" })
-                    }
                     let v = (c.fill_byte & 255u32).to_u8()
                     for i in 0u64..n {
                         storage[off + i] = v
@@ -657,24 +707,15 @@ pub layer FakeGpu: Gpu, FakeGpuInspect {
                     let .Some(src_view) = s.buffers.get_view(src_h) else {
                         return Result.Err(GpuError.SubmitFailed { code: -4i32, message: "unknown copy src" })
                     }
-                    if src_off > src_view.len() || n > src_view.len() - src_off {
-                        return Result.Err(GpuError.SubmitFailed { code: -2i32, message: "copy src out of bounds" })
-                    }
                     let tmp = src_view[src_off..(src_off + n)].to_vec()
                     let maybe_dst = s.buffers.remove(dst_h)
                     let .Some(dst_buf) = move maybe_dst else {
                         return Result.Err(GpuError.SubmitFailed { code: -4i32, message: "unknown copy dst" })
                     }
-                    if dst_off > dst_buf.len() || n > dst_buf.len() - dst_off {
-                        s.buffers.insert(dst_h, move dst_buf)
-                        return Result.Err(GpuError.SubmitFailed { code: -2i32, message: "copy dst out of bounds" })
-                    }
                     for i in 0u64..n {
                         dst_buf[dst_off + i] = tmp[i]
                     }
                     s.buffers.insert(dst_h, move dst_buf)
-                } else {
-                    return Result.Err(GpuError.SubmitFailed { code: -5i32, message: "unknown op" })
                 }
             }
             Result.Ok(())
