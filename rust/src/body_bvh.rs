@@ -1,7 +1,7 @@
 //! Native Rust CPU BVH for the moving body mesh + Metal signed closest-point traversal +
 //! f64 double-precision Woop watertight ray fallback + contact-plane assembly.
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use bytemuck::{Pod, Zeroable};
 use rayon::prelude::*;
 
@@ -412,8 +412,15 @@ impl MovingBodyBvh {
         }
     }
 
-    /// Execute the raw Metal signed-body query (returns shared `results` `[n_cloth * 4]`).
-    pub fn query_metal(&self, gpu: &GpuDevice, x_buf: &Buffer<f32>) -> Result<&[f32]> {
+    /// Execute the raw Metal signed-body query (takes `&mut self` so callers cannot hold a
+    /// borrowed result slice across a subsequent query).
+    pub fn query_metal(&mut self, gpu: &GpuDevice, x_buf: &Buffer<f32>) -> Result<&[f32]> {
+        ensure!(
+            x_buf.len() == self.n_cloth * 3,
+            "query_metal x_buf len {} != {}",
+            x_buf.len(),
+            self.n_cloth * 3
+        );
         let qp = BodyQueryParams {
             n_queries: self.n_cloth as u32,
             root: 0,
@@ -421,15 +428,15 @@ impl MovingBodyBvh {
         };
         submit_sync(gpu, |batch| {
             batch.set_pipeline(&self.p_query);
-            batch.set_buffer(0, x_buf);
-            batch.set_buffer(1, &self.body_pos_buf);
-            batch.set_buffer(2, &self.body_faces_buf);
-            batch.set_buffer(3, &self.order_buf);
-            batch.set_buffer(4, &self.lo_buf);
-            batch.set_buffer(5, &self.hi_buf);
-            batch.set_buffer(6, &self.queries_buf);
-            batch.set_buffer(7, &self.hint_buf);
-            batch.set_buffer(8, &self.results_buf);
+            batch.set_buffer_read(0, x_buf);
+            batch.set_buffer_read(1, &self.body_pos_buf);
+            batch.set_buffer_read(2, &self.body_faces_buf);
+            batch.set_buffer_read(3, &self.order_buf);
+            batch.set_buffer_read(4, &self.lo_buf);
+            batch.set_buffer_read(5, &self.hi_buf);
+            batch.set_buffer_read(6, &self.queries_buf);
+            batch.set_buffer_read(7, &self.hint_buf);
+            batch.set_buffer_write(8, &mut self.results_buf);
             batch.set_bytes(9, &qp);
             batch.dispatch_1d(self.n_cloth, 64);
             Ok(())
@@ -447,6 +454,17 @@ impl MovingBodyBvh {
         body_now: &[f32],
         body_next: &[f32],
     ) -> Result<()> {
+        ensure!(
+            x_buf.len() == self.n_cloth * 3,
+            "prepare_body x_buf len {} != {}",
+            x_buf.len(),
+            self.n_cloth * 3
+        );
+        ensure!(
+            body_now.len() == self.body_pos_buf.len() && body_next.len() == self.body_pos_buf.len(),
+            "prepare_body vertex buffer length mismatch (expected {})",
+            self.body_pos_buf.len()
+        );
         self.refit(body_next);
         self.query_metal(gpu, x_buf)?;
 

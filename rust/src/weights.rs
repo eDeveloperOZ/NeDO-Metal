@@ -77,15 +77,19 @@ impl CheckpointWeights {
                 );
             }
             let raw = view.data();
-            let values: Vec<f32> = bytemuck::cast_slice::<u8, f32>(raw).to_vec();
             let expected_len: usize = expected_shape.iter().product();
-            if values.len() != expected_len {
+            if raw.len() != expected_len * 4 {
                 bail!(
-                    "Tensor '{name}' byte length mismatch: got {} f32s, expected {}",
-                    values.len(),
-                    expected_len
+                    "Tensor '{name}' byte length mismatch: got {} bytes, expected {}",
+                    raw.len(),
+                    expected_len * 4
                 );
             }
+            // Alignment-independent little-endian F32 decoding (never panics on unaligned tensor offsets).
+            let values: Vec<f32> = raw
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
             if values.iter().any(|v| !v.is_finite()) {
                 bail!("Tensor '{name}' contains non-finite values");
             }

@@ -108,12 +108,12 @@ impl GpuElastic {
         })
     }
 
-    pub fn encode_add(
-        &self,
+    pub(crate) fn encode_add(
+        &mut self,
         batch: &mut CommandBatch,
         x: &Buffer<f32>,
         base: &Buffer<f32>,
-        gradient_out: &Buffer<f32>,
+        gradient_out: &mut Buffer<f32>,
         mode: u32,
     ) {
         let ep = ElasticParams {
@@ -125,41 +125,67 @@ impl GpuElastic {
             mode,
         };
         batch.set_pipeline(&self.p_primitives);
-        batch.set_buffer(0, x);
-        batch.set_buffer(1, &self.faces);
-        batch.set_buffer(2, &self.hinges);
-        batch.set_buffer(3, &self.dm_inv);
-        batch.set_buffer(4, &self.area);
-        batch.set_buffer(5, &self.bend_weights);
-        batch.set_buffer(6, &self.terms);
+        batch.set_buffer_read(0, x);
+        batch.set_buffer_read(1, &self.faces);
+        batch.set_buffer_read(2, &self.hinges);
+        batch.set_buffer_read(3, &self.dm_inv);
+        batch.set_buffer_read(4, &self.area);
+        batch.set_buffer_read(5, &self.bend_weights);
+        batch.set_buffer_write(6, &mut self.terms);
         batch.set_bytes(7, &ep);
         batch.dispatch_1d(self.rows, 128);
 
         let nv = self.n_vertices as u32;
         batch.set_pipeline(&self.p_gather);
-        batch.set_buffer(0, base);
-        batch.set_buffer(1, &self.terms);
-        batch.set_buffer(2, &self.offsets);
-        batch.set_buffer(3, &self.corners);
-        batch.set_buffer(4, gradient_out);
+        batch.set_buffer_read(0, base);
+        batch.set_buffer_read(1, &self.terms);
+        batch.set_buffer_read(2, &self.offsets);
+        batch.set_buffer_read(3, &self.corners);
+        batch.set_buffer_write(4, gradient_out);
         batch.set_bytes(5, &nv);
         batch.dispatch_1d(self.n_vertices, 128);
     }
 
     /// Synchronous evaluation of elastic gradient added onto `base` (mode: 0=both, 1=stretch, 2=bend).
     pub fn evaluate_sync(
-        &self,
+        &mut self,
         gpu: &GpuDevice,
         x: &Buffer<f32>,
         base: &Buffer<f32>,
-        out: &Buffer<f32>,
+        out: &mut Buffer<f32>,
         mode: u32,
     ) -> Result<()> {
+        let n3 = self.n_vertices * 3;
+        ensure!(x.len() == n3, "x len {} != {n3}", x.len());
+        ensure!(base.len() == n3, "base len {} != {n3}", base.len());
+        ensure!(out.len() == n3, "out len {} != {n3}", out.len());
+        ensure!(mode <= 2, "invalid elastic mode {mode}");
         submit_sync(gpu, |batch| {
             self.encode_add(batch, x, base, out, mode);
             Ok(())
         })
     }
+}
+
+/// Evaluate the device binary64-rounded `hinge_angle(y, x)` kernel on a list of `(y, x)` pairs.
+pub fn eval_hinge_angles_gpu(gpu: &mut GpuDevice, pairs_yx: &[f32]) -> Result<Vec<f32>> {
+    ensure!(pairs_yx.len().is_multiple_of(2), "pairs_yx length must be even");
+    let count = pairs_yx.len() / 2;
+    ensure!(count <= i32::MAX as usize, "pairs count exceeds 32-bit limit");
+    gpu.compile_library("elastic", ELASTIC_SHADER)?;
+    let p_probe = gpu.pipeline("elastic", "test_hinge_angles")?;
+    let op_buf = gpu.buffer_from_slice(pairs_yx)?;
+    let mut out_buf = gpu.alloc_zeroed::<f32>(count)?;
+    let c_u32 = count as u32;
+    submit_sync(gpu, |batch| {
+        batch.set_pipeline(&p_probe);
+        batch.set_buffer_read(0, &op_buf);
+        batch.set_buffer_write(1, &mut out_buf);
+        batch.set_bytes(2, &c_u32);
+        batch.dispatch_1d(count, 64);
+        Ok(())
+    })?;
+    Ok(out_buf.read_vec())
 }
 
 /// Scalar stretching potential on CPU (used for finite-difference gradient verification).
@@ -328,7 +354,7 @@ pub fn simulate_hanging_cloth(
     let p_vertex = gpu.pipeline("elastic", "hanging_vertex_gradient")?;
     let p_step = gpu.pipeline("network_fp32", "fp32_step_candidate")?;
 
-    let elastic = GpuElastic::new(
+    let mut elastic = GpuElastic::new(
         gpu,
         n,
         &scene.faces,
@@ -343,7 +369,7 @@ pub fn simulate_hanging_cloth(
         HANGING_SLOPE,
     )?;
 
-    let net = Fp32Network::new(gpu, weights, n)?;
+    let mut net = Fp32Network::new(gpu, weights, n)?;
     let graph = GpuGraph::from_edges(gpu, &scene.geom.edges, n)?;
 
     let rest_buf = gpu.buffer_from_slice(&scene.rest)?;
@@ -356,9 +382,9 @@ pub fn simulate_hanging_cloth(
     let mut x_buf = gpu.buffer_from_slice(&x_host)?;
     let mut next_x_buf = gpu.alloc_zeroed::<f32>(n * 3)?;
     let mut inertial_buf = gpu.alloc_zeroed::<f32>(n * 3)?;
-    let base_grad_buf = gpu.alloc_zeroed::<f32>(n * 3)?;
-    let grad_buf = gpu.alloc_zeroed::<f32>(n * 3)?;
-    let update_buf = gpu.alloc_zeroed::<f32>(n * 3)?;
+    let mut base_grad_buf = gpu.alloc_zeroed::<f32>(n * 3)?;
+    let mut grad_buf = gpu.alloc_zeroed::<f32>(n * 3)?;
+    let mut update_buf = gpu.alloc_zeroed::<f32>(n * 3)?;
 
     let mut hist = GpuHistory::initial(gpu, n)?;
     let mut next_prev_grad = gpu.alloc_zeroed::<f32>(n * 3)?;
@@ -397,15 +423,15 @@ pub fn simulate_hanging_cloth(
             for _iter in 0..iterations {
                 // 1. Base inertia + gravity gradient
                 batch.set_pipeline(&p_vertex);
-                batch.set_buffer(0, &x_buf);
-                batch.set_buffer(1, &inertial_buf);
-                batch.set_buffer(2, &mass_buf);
-                batch.set_buffer(3, &base_grad_buf);
+                batch.set_buffer_read(0, &x_buf);
+                batch.set_buffer_read(1, &inertial_buf);
+                batch.set_buffer_read(2, &mass_buf);
+                batch.set_buffer_write(3, &mut base_grad_buf);
                 batch.set_bytes(4, &vp);
                 batch.dispatch_1d(n, 128);
 
                 // 2. Analytical stretching + bending gradient
-                elastic.encode_add(batch, &x_buf, &base_grad_buf, &grad_buf, 0);
+                elastic.encode_add(batch, &x_buf, &base_grad_buf, &mut grad_buf, 0);
 
                 // 3. FP32 neural optimizer forward pass
                 net.encode_forward(
@@ -416,19 +442,19 @@ pub fn simulate_hanging_cloth(
                     &hist.log_scale,
                     &pinned_buf,
                     &graph,
-                    &update_buf,
-                    &next_prev_grad,
-                    &next_log_scale,
+                    &mut update_buf,
+                    &mut next_prev_grad,
+                    &mut next_log_scale,
                 );
 
                 // 4. Apply update with pin restoration and record accepted displacement
                 batch.set_pipeline(&p_step);
-                batch.set_buffer(0, &x_buf);
-                batch.set_buffer(1, &rest_buf);
-                batch.set_buffer(2, &update_buf);
-                batch.set_buffer(3, &pinned_buf);
-                batch.set_buffer(4, &next_x_buf);
-                batch.set_buffer(5, &next_prev_update);
+                batch.set_buffer_read(0, &x_buf);
+                batch.set_buffer_read(1, &rest_buf);
+                batch.set_buffer_read(2, &update_buf);
+                batch.set_buffer_read(3, &pinned_buf);
+                batch.set_buffer_write(4, &mut next_x_buf);
+                batch.set_buffer_write(5, &mut next_prev_update);
                 batch.set_bytes(6, &n_u32);
                 batch.dispatch_1d(n, 128);
 

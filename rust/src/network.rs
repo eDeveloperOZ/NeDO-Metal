@@ -62,6 +62,47 @@ impl GpuGraph {
         n_vertices: usize,
         max_deg: usize,
     ) -> Result<Self> {
+        ensure!(n_vertices > 0 && n_vertices <= i32::MAX as usize, "Invalid vertex count {n_vertices}");
+        ensure!(max_deg > 0 && max_deg <= i32::MAX as usize, "Invalid max_deg {max_deg}");
+        let expected_idx_len = n_vertices
+            .checked_mul(max_deg)
+            .ok_or_else(|| anyhow::anyhow!("Graph index buffer size overflow"))?;
+        ensure!(
+            expected_idx_len <= i32::MAX as usize,
+            "Graph index buffer length {expected_idx_len} exceeds 32-bit shader indexing limit"
+        );
+        ensure!(
+            degree.len() == n_vertices,
+            "Graph degree length {} != n_vertices {n_vertices}",
+            degree.len()
+        );
+        ensure!(
+            indices.len() == expected_idx_len,
+            "Graph indices length {} != n_vertices * max_deg ({expected_idx_len})",
+            indices.len()
+        );
+        let nv_i32 = n_vertices as i32;
+        let max_deg_i32 = max_deg as i32;
+        for (v, &deg) in degree.iter().enumerate() {
+            ensure!(
+                deg >= 1 && deg <= max_deg_i32,
+                "Vertex {v} degree {deg} out of valid range 1..={max_deg_i32}"
+            );
+            let row = &indices[v * max_deg..(v + 1) * max_deg];
+            for (k, &nb) in row.iter().enumerate() {
+                if (k as i32) < deg {
+                    ensure!(
+                        nb >= 0 && nb < nv_i32,
+                        "Vertex {v} neighbor[{k}]={nb} out of bounds 0..{nv_i32}"
+                    );
+                } else {
+                    ensure!(
+                        nb == nv_i32,
+                        "Vertex {v} padding slot[{k}]={nb} must equal sentinel {nv_i32}"
+                    );
+                }
+            }
+        }
         Ok(Self {
             indices: gpu.buffer_from_slice(indices)?,
             degree: gpu.buffer_from_slice(degree)?,
@@ -259,8 +300,8 @@ impl Fp32Network {
 
     /// Encode one complete FP32 optimizer forward pass into `batch`.
     #[allow(clippy::too_many_arguments)]
-    pub fn encode_forward(
-        &self,
+    pub(crate) fn encode_forward(
+        &mut self,
         batch: &mut CommandBatch,
         gradient: &Buffer<f32>,
         prev_grad: &Buffer<f32>,
@@ -268,9 +309,9 @@ impl Fp32Network {
         log_scale_in: &Buffer<f32>,
         pinned: &Buffer<u8>,
         graph: &GpuGraph,
-        update_out: &Buffer<f32>,
-        raw_out: &Buffer<f32>,
-        log_scale_out: &Buffer<f32>,
+        update_out: &mut Buffer<f32>,
+        raw_out: &mut Buffer<f32>,
+        log_scale_out: &mut Buffer<f32>,
     ) {
         let n = self.n_vertices;
         let rms_p = RmsParams {
@@ -280,68 +321,72 @@ impl Fp32Network {
 
         // 1. RMS peak + raw masking
         batch.set_pipeline(&self.p_rms_peak);
-        batch.set_buffer(0, gradient);
-        batch.set_buffer(1, pinned);
-        batch.set_buffer(2, raw_out);
-        batch.set_buffer(3, &self.group_peak);
-        batch.set_buffer(4, &self.group_free);
+        batch.set_buffer_read(0, gradient);
+        batch.set_buffer_read(1, pinned);
+        batch.set_buffer_write(2, raw_out);
+        batch.set_buffer_write(3, &mut self.group_peak);
+        batch.set_buffer_write(4, &mut self.group_free);
         batch.set_bytes(5, &rms_p);
         batch.dispatch_threadgroups((self.rms_groups, 1, 1), (256, 1, 1));
 
         batch.set_pipeline(&self.p_rms_peak_fin);
-        batch.set_buffer(0, &self.group_peak);
-        batch.set_buffer(1, &self.group_free);
-        batch.set_buffer(2, &self.stats);
+        batch.set_buffer_read(0, &self.group_peak);
+        batch.set_buffer_read(1, &self.group_free);
+        batch.set_buffer_write(2, &mut self.stats);
         batch.set_bytes(3, &rms_p);
         batch.dispatch_threadgroups((1, 1, 1), (256, 1, 1));
 
         // 2. RMS sum of squares
         batch.set_pipeline(&self.p_rms_sumsq);
-        batch.set_buffer(0, raw_out);
-        batch.set_buffer(1, &self.stats);
-        batch.set_buffer(2, &self.group_sum);
+        batch.set_buffer_read(0, raw_out);
+        batch.set_buffer_read(1, &self.stats);
+        batch.set_buffer_write(2, &mut self.group_sum);
         batch.set_bytes(3, &rms_p);
         batch.dispatch_threadgroups((self.rms_groups, 1, 1), (256, 1, 1));
 
         batch.set_pipeline(&self.p_rms_fin);
-        batch.set_buffer(0, &self.group_sum);
-        batch.set_buffer(1, &self.stats);
+        batch.set_buffer_read(0, &self.group_sum);
+        batch.set_buffer_write(1, &mut self.stats);
         batch.set_bytes(2, &rms_p);
         batch.dispatch_threadgroups((1, 1, 1), (256, 1, 1));
 
         // 3. Build 9-channel features
         let n_u32 = n as u32;
         batch.set_pipeline(&self.p_build_feat);
-        batch.set_buffer(0, raw_out);
-        batch.set_buffer(1, prev_grad);
-        batch.set_buffer(2, prev_update);
-        batch.set_buffer(3, log_scale_in);
-        batch.set_buffer(4, pinned);
-        batch.set_buffer(5, &self.stats);
-        batch.set_buffer(6, &self.features);
+        batch.set_buffer_read(0, raw_out);
+        batch.set_buffer_read(1, prev_grad);
+        batch.set_buffer_read(2, prev_update);
+        batch.set_buffer_read(3, log_scale_in);
+        batch.set_buffer_read(4, pinned);
+        batch.set_buffer_read(5, &self.stats);
+        batch.set_buffer_write(6, &mut self.features);
         batch.set_bytes(7, &n_u32);
         batch.dispatch_1d(n, 128);
 
         // 4. Input encoder: 9 -> 96 (SiLU) -> 96
-        self.encode_linear(
+        encode_linear_fp32(
+            &self.p_linear,
+            n,
             batch,
             &self.features,
             &self.in0_w,
             &self.in0_b,
             &self.dummy_skip,
-            &self.buf_a,
+            &mut self.buf_a,
             9,
             WIDTH,
             1,
             0,
         );
-        self.encode_linear(
+        encode_linear_fp32(
+            &self.p_linear,
+            n,
             batch,
             &self.buf_a,
             &self.in2_w,
             &self.in2_b,
             &self.dummy_skip,
-            &self.buf_b, // x
+            &mut self.buf_b, // x
             WIDTH,
             WIDTH,
             0,
@@ -350,10 +395,10 @@ impl Fp32Network {
 
         // 5. Block 0: norm1 -> neighbor_mean -> projection + x
         batch.set_pipeline(&self.p_layernorm);
-        batch.set_buffer(0, &self.buf_b);
-        batch.set_buffer(1, &self.norm1_w);
-        batch.set_buffer(2, &self.norm1_b);
-        batch.set_buffer(3, &self.buf_a);
+        batch.set_buffer_read(0, &self.buf_b);
+        batch.set_buffer_read(1, &self.norm1_w);
+        batch.set_buffer_read(2, &self.norm1_b);
+        batch.set_buffer_write(3, &mut self.buf_a);
         batch.set_bytes(4, &n_u32);
         batch.dispatch_1d(n * 32, 256);
 
@@ -363,21 +408,23 @@ impl Fp32Network {
             width: WIDTH as u32,
         };
         batch.set_pipeline(&self.p_neighbor);
-        batch.set_buffer(0, &self.buf_a);
-        batch.set_buffer(1, &graph.indices);
-        batch.set_buffer(2, &graph.degree);
-        batch.set_buffer(3, &self.buf_c);
+        batch.set_buffer_read(0, &self.buf_a);
+        batch.set_buffer_read(1, &graph.indices);
+        batch.set_buffer_read(2, &graph.degree);
+        batch.set_buffer_write(3, &mut self.buf_c);
         batch.set_bytes(4, &nb_p);
         batch.dispatch_1d(n * WIDTH, 128);
 
         // buf_a = x + projection(mean)
-        self.encode_linear(
+        encode_linear_fp32(
+            &self.p_linear,
+            n,
             batch,
             &self.buf_c,
             &self.proj_w,
             &self.proj_b,
             &self.buf_b,
-            &self.buf_a,
+            &mut self.buf_a,
             WIDTH,
             WIDTH,
             0,
@@ -386,33 +433,37 @@ impl Fp32Network {
 
         // 6. Block 0 MLP: norm2 -> 96->384 (GELU) -> 384->96 + residual(buf_a)
         batch.set_pipeline(&self.p_layernorm);
-        batch.set_buffer(0, &self.buf_a);
-        batch.set_buffer(1, &self.norm2_w);
-        batch.set_buffer(2, &self.norm2_b);
-        batch.set_buffer(3, &self.buf_b);
+        batch.set_buffer_read(0, &self.buf_a);
+        batch.set_buffer_read(1, &self.norm2_w);
+        batch.set_buffer_read(2, &self.norm2_b);
+        batch.set_buffer_write(3, &mut self.buf_b);
         batch.set_bytes(4, &n_u32);
         batch.dispatch_1d(n * 32, 256);
 
-        self.encode_linear(
+        encode_linear_fp32(
+            &self.p_linear,
+            n,
             batch,
             &self.buf_b,
             &self.mlp0_w,
             &self.mlp0_b,
             &self.dummy_skip,
-            &self.mlp_hidden,
+            &mut self.mlp_hidden,
             WIDTH,
             MLP_WIDTH,
             2,
             0,
         );
 
-        self.encode_linear(
+        encode_linear_fp32(
+            &self.p_linear,
+            n,
             batch,
             &self.mlp_hidden,
             &self.mlp2_w,
             &self.mlp2_b,
             &self.buf_a,
-            &self.buf_b,
+            &mut self.buf_b,
             MLP_WIDTH,
             WIDTH,
             0,
@@ -421,33 +472,37 @@ impl Fp32Network {
 
         // 7. output_norm -> hidden (buf_a)
         batch.set_pipeline(&self.p_layernorm);
-        batch.set_buffer(0, &self.buf_b);
-        batch.set_buffer(1, &self.out_norm_w);
-        batch.set_buffer(2, &self.out_norm_b);
-        batch.set_buffer(3, &self.buf_a);
+        batch.set_buffer_read(0, &self.buf_b);
+        batch.set_buffer_read(1, &self.out_norm_w);
+        batch.set_buffer_read(2, &self.out_norm_b);
+        batch.set_buffer_write(3, &mut self.buf_a);
         batch.set_bytes(4, &n_u32);
         batch.dispatch_1d(n * 32, 256);
 
         // 8. Direction head: 96 -> 96 (SiLU) -> 3 (tanh)
-        self.encode_linear(
+        encode_linear_fp32(
+            &self.p_linear,
+            n,
             batch,
             &self.buf_a,
             &self.dir0_w,
             &self.dir0_b,
             &self.dummy_skip,
-            &self.buf_b,
+            &mut self.buf_b,
             WIDTH,
             WIDTH,
             1,
             0,
         );
-        self.encode_linear(
+        encode_linear_fp32(
+            &self.p_linear,
+            n,
             batch,
             &self.buf_b,
             &self.dir2_w,
             &self.dir2_b,
             &self.dummy_skip,
-            &self.direction,
+            &mut self.direction,
             WIDTH,
             3,
             3,
@@ -456,65 +511,34 @@ impl Fp32Network {
 
         // 9. Pool mean -> scale_head -> log_scale_out
         batch.set_pipeline(&self.p_pool);
-        batch.set_buffer(0, &self.buf_a);
-        batch.set_buffer(1, &self.pooled);
+        batch.set_buffer_read(0, &self.buf_a);
+        batch.set_buffer_write(1, &mut self.pooled);
         batch.set_bytes(2, &n_u32);
         batch.dispatch_1d(WIDTH, 96);
 
         batch.set_pipeline(&self.p_scale_head);
-        batch.set_buffer(0, &self.pooled);
-        batch.set_buffer(1, &self.scale0_w);
-        batch.set_buffer(2, &self.scale0_b);
-        batch.set_buffer(3, &self.scale2_w);
-        batch.set_buffer(4, &self.scale2_b);
-        batch.set_buffer(5, log_scale_in);
-        batch.set_buffer(6, log_scale_out);
+        batch.set_buffer_read(0, &self.pooled);
+        batch.set_buffer_read(1, &self.scale0_w);
+        batch.set_buffer_read(2, &self.scale0_b);
+        batch.set_buffer_read(3, &self.scale2_w);
+        batch.set_buffer_read(4, &self.scale2_b);
+        batch.set_buffer_read(5, log_scale_in);
+        batch.set_buffer_write(6, log_scale_out);
         batch.dispatch_threadgroups((1, 1, 1), (96, 1, 1));
 
         // 10. update = exp(log_scale_out) * direction
         batch.set_pipeline(&self.p_apply_scale);
-        batch.set_buffer(0, &self.direction);
-        batch.set_buffer(1, log_scale_out);
-        batch.set_buffer(2, update_out);
+        batch.set_buffer_read(0, &self.direction);
+        batch.set_buffer_read(1, log_scale_out);
+        batch.set_buffer_write(2, update_out);
         batch.set_bytes(3, &n_u32);
         batch.dispatch_1d(n, 128);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn encode_linear(
-        &self,
-        batch: &mut CommandBatch,
-        x: &Buffer<f32>,
-        w: &Buffer<f32>,
-        b: &Buffer<f32>,
-        skip: &Buffer<f32>,
-        out: &Buffer<f32>,
-        k: usize,
-        n: usize,
-        act: u32,
-        add_skip: u32,
-    ) {
-        let lp = LinearParams {
-            m: self.n_vertices as u32,
-            k: k as u32,
-            n: n as u32,
-            act,
-            add_skip,
-        };
-        batch.set_pipeline(&self.p_linear);
-        batch.set_buffer(0, x);
-        batch.set_buffer(1, w);
-        batch.set_buffer(2, b);
-        batch.set_buffer(3, skip);
-        batch.set_buffer(4, out);
-        batch.set_bytes(5, &lp);
-        batch.dispatch_1d(self.n_vertices * n, 128);
-    }
-
-    /// Synchronous convenience wrapper for tests.
+    /// Synchronous convenience wrapper for tests and external callers (validates all buffer lengths).
     #[allow(clippy::too_many_arguments)]
     pub fn forward_sync(
-        &self,
+        &mut self,
         gpu: &GpuDevice,
         gradient: &Buffer<f32>,
         prev_grad: &Buffer<f32>,
@@ -522,10 +546,22 @@ impl Fp32Network {
         log_scale_in: &Buffer<f32>,
         pinned: &Buffer<u8>,
         graph: &GpuGraph,
-        update_out: &Buffer<f32>,
-        raw_out: &Buffer<f32>,
-        log_scale_out: &Buffer<f32>,
+        update_out: &mut Buffer<f32>,
+        raw_out: &mut Buffer<f32>,
+        log_scale_out: &mut Buffer<f32>,
     ) -> Result<()> {
+        validate_network_io(
+            self.n_vertices,
+            gradient,
+            prev_grad,
+            prev_update,
+            log_scale_in,
+            pinned,
+            graph,
+            update_out,
+            raw_out,
+            log_scale_out,
+        )?;
         submit_sync(gpu, |batch| {
             self.encode_forward(
                 batch,
@@ -542,6 +578,64 @@ impl Fp32Network {
             Ok(())
         })
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_network_io(
+    n: usize,
+    gradient: &Buffer<f32>,
+    prev_grad: &Buffer<f32>,
+    prev_update: &Buffer<f32>,
+    log_scale_in: &Buffer<f32>,
+    pinned: &Buffer<u8>,
+    graph: &GpuGraph,
+    update_out: &Buffer<f32>,
+    raw_out: &Buffer<f32>,
+    log_scale_out: &Buffer<f32>,
+) -> Result<()> {
+    let n3 = n * 3;
+    ensure!(gradient.len() == n3, "gradient len {} != {n3}", gradient.len());
+    ensure!(prev_grad.len() == n3, "prev_grad len {} != {n3}", prev_grad.len());
+    ensure!(prev_update.len() == n3, "prev_update len {} != {n3}", prev_update.len());
+    ensure!(log_scale_in.len() == 3, "log_scale_in len {} != 3", log_scale_in.len());
+    ensure!(pinned.len() == n, "pinned len {} != {n}", pinned.len());
+    ensure!(graph.n_vertices == n, "graph vertices {} != {n}", graph.n_vertices);
+    ensure!(update_out.len() == n3, "update_out len {} != {n3}", update_out.len());
+    ensure!(raw_out.len() == n3, "raw_out len {} != {n3}", raw_out.len());
+    ensure!(log_scale_out.len() == 3, "log_scale_out len {} != 3", log_scale_out.len());
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_linear_fp32(
+    p_linear: &Pipeline,
+    n_vertices: usize,
+    batch: &mut CommandBatch,
+    x: &Buffer<f32>,
+    w: &Buffer<f32>,
+    b: &Buffer<f32>,
+    skip: &Buffer<f32>,
+    out: &mut Buffer<f32>,
+    k: usize,
+    n: usize,
+    act: u32,
+    add_skip: u32,
+) {
+    let lp = LinearParams {
+        m: n_vertices as u32,
+        k: k as u32,
+        n: n as u32,
+        act,
+        add_skip,
+    };
+    batch.set_pipeline(p_linear);
+    batch.set_buffer_read(0, x);
+    batch.set_buffer_read(1, w);
+    batch.set_buffer_read(2, b);
+    batch.set_buffer_read(3, skip);
+    batch.set_buffer_write(4, out);
+    batch.set_bytes(5, &lp);
+    batch.dispatch_1d(n_vertices * n, 128);
 }
 
 /// FP16-hidden / FP32-accumulate / FP32-state NeDO garment optimizer for Two layers.
@@ -697,69 +791,10 @@ impl GarmentNetwork {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn encode_gemm(
-        &self,
-        batch: &mut CommandBatch,
-        a: &Buffer<f16>,
-        b: &Buffer<f16>,
-        bias: &Buffer<f16>,
-        c: &Buffer<f16>,
-        k: usize,
-        n: usize,
-        act: u32,
-    ) {
-        let gp = GemmF16Params {
-            m: self.n_vertices as u32,
-            k: k as u32,
-            n: n as u32,
-            act,
-        };
-        batch.set_pipeline(&self.p_gemm_f16);
-        batch.set_buffer(0, a);
-        batch.set_buffer(1, b);
-        batch.set_buffer(2, bias);
-        batch.set_buffer(3, c);
-        batch.set_bytes(4, &gp);
-        let gx = n.div_ceil(32);
-        let gy = self.n_vertices.div_ceil(32);
-        batch.dispatch_threadgroups((gx, gy, 1), (128, 1, 1));
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn encode_norm(
-        &self,
-        batch: &mut CommandBatch,
-        x: &Buffer<f16>,
-        skip: &Buffer<f16>,
-        weight: &Buffer<f16>,
-        bias: &Buffer<f16>,
-        out: &Buffer<f16>,
-        residual: &Buffer<f16>,
-        add_skip: bool,
-        save_residual: bool,
-    ) {
-        let np = NormParams {
-            n_vertices: self.n_vertices as u32,
-            add_skip: u32::from(add_skip),
-            save_residual: u32::from(save_residual),
-            eps: 1.0e-5,
-        };
-        batch.set_pipeline(&self.p_normalize);
-        batch.set_buffer(0, x);
-        batch.set_buffer(1, skip);
-        batch.set_buffer(2, weight);
-        batch.set_buffer(3, bias);
-        batch.set_buffer(4, out);
-        batch.set_buffer(5, residual);
-        batch.set_bytes(6, &np);
-        batch.dispatch_1d(self.n_vertices * 32, 256);
-    }
-
     /// Encode one complete FP16 garment optimizer forward pass into `batch`.
     #[allow(clippy::too_many_arguments)]
-    pub fn encode_forward(
-        &self,
+    pub(crate) fn encode_forward(
+        &mut self,
         batch: &mut CommandBatch,
         gradient: &Buffer<f32>,
         prev_grad: &Buffer<f32>,
@@ -767,9 +802,9 @@ impl GarmentNetwork {
         log_scale_in: &Buffer<f32>,
         pinned: &Buffer<u8>,
         graph: &GpuGraph,
-        update_out: &Buffer<f32>,
-        raw_out: &Buffer<f32>,
-        log_scale_out: &Buffer<f32>,
+        update_out: &mut Buffer<f32>,
+        raw_out: &mut Buffer<f32>,
+        log_scale_out: &mut Buffer<f32>,
     ) {
         let n = self.n_vertices;
         let n_u32 = n as u32;
@@ -780,75 +815,79 @@ impl GarmentNetwork {
 
         // 1. FP32 RMS peak, sumsq, finalize
         batch.set_pipeline(&self.p_rms_peak);
-        batch.set_buffer(0, gradient);
-        batch.set_buffer(1, pinned);
-        batch.set_buffer(2, raw_out);
-        batch.set_buffer(3, &self.group_peak);
-        batch.set_buffer(4, &self.group_free);
+        batch.set_buffer_read(0, gradient);
+        batch.set_buffer_read(1, pinned);
+        batch.set_buffer_write(2, raw_out);
+        batch.set_buffer_write(3, &mut self.group_peak);
+        batch.set_buffer_write(4, &mut self.group_free);
         batch.set_bytes(5, &rms_p);
         batch.dispatch_threadgroups((self.rms_groups, 1, 1), (256, 1, 1));
 
         batch.set_pipeline(&self.p_rms_peak_fin);
-        batch.set_buffer(0, &self.group_peak);
-        batch.set_buffer(1, &self.group_free);
-        batch.set_buffer(2, &self.stats);
+        batch.set_buffer_read(0, &self.group_peak);
+        batch.set_buffer_read(1, &self.group_free);
+        batch.set_buffer_write(2, &mut self.stats);
         batch.set_bytes(3, &rms_p);
         batch.dispatch_threadgroups((1, 1, 1), (256, 1, 1));
 
         batch.set_pipeline(&self.p_rms_sumsq);
-        batch.set_buffer(0, raw_out);
-        batch.set_buffer(1, &self.stats);
-        batch.set_buffer(2, &self.group_sum);
+        batch.set_buffer_read(0, raw_out);
+        batch.set_buffer_read(1, &self.stats);
+        batch.set_buffer_write(2, &mut self.group_sum);
         batch.set_bytes(3, &rms_p);
         batch.dispatch_threadgroups((self.rms_groups, 1, 1), (256, 1, 1));
 
         batch.set_pipeline(&self.p_rms_fin);
-        batch.set_buffer(0, &self.group_sum);
-        batch.set_buffer(1, &self.stats);
+        batch.set_buffer_read(0, &self.group_sum);
+        batch.set_buffer_write(1, &mut self.stats);
         batch.set_bytes(2, &rms_p);
         batch.dispatch_threadgroups((1, 1, 1), (256, 1, 1));
 
         // 2. Build FP16 features
         batch.set_pipeline(&self.p_build_feat_f16);
-        batch.set_buffer(0, raw_out);
-        batch.set_buffer(1, prev_grad);
-        batch.set_buffer(2, prev_update);
-        batch.set_buffer(3, log_scale_in);
-        batch.set_buffer(4, pinned);
-        batch.set_buffer(5, &self.stats);
-        batch.set_buffer(6, &self.features_f16);
+        batch.set_buffer_read(0, raw_out);
+        batch.set_buffer_read(1, prev_grad);
+        batch.set_buffer_read(2, prev_update);
+        batch.set_buffer_read(3, log_scale_in);
+        batch.set_buffer_read(4, pinned);
+        batch.set_buffer_read(5, &self.stats);
+        batch.set_buffer_write(6, &mut self.features_f16);
         batch.set_bytes(7, &n_u32);
         batch.dispatch_1d(n, 128);
 
         // 3. Input encoder: 9 -> 96 (SiLU) -> 96 => buf_b (x)
         batch.set_pipeline(&self.p_lin_9_96_silu);
-        batch.set_buffer(0, &self.features_f16);
-        batch.set_buffer(1, &self.in0_w);
-        batch.set_buffer(2, &self.in0_b);
-        batch.set_buffer(3, &self.buf_a);
+        batch.set_buffer_read(0, &self.features_f16);
+        batch.set_buffer_read(1, &self.in0_w);
+        batch.set_buffer_read(2, &self.in0_b);
+        batch.set_buffer_write(3, &mut self.buf_a);
         batch.set_bytes(4, &n_u32);
         batch.dispatch_1d(n * WIDTH, 128);
 
-        self.encode_gemm(
+        encode_gemm_f16(
+            &self.p_gemm_f16,
+            n,
             batch,
             &self.buf_a,
             &self.in2_wt,
             &self.in2_b,
-            &self.buf_b, // x
+            &mut self.buf_b, // x
             WIDTH,
             WIDTH,
             0,
         );
 
         // 4. norm1(x) -> buf_a, then neighbor_mean(buf_a) -> buf_c
-        self.encode_norm(
+        encode_norm_f16(
+            &self.p_normalize,
+            n,
             batch,
             &self.buf_b,
             &self.buf_b,
             &self.norm1_w,
             &self.norm1_b,
-            &self.buf_a,
-            &self.dummy_f16,
+            &mut self.buf_a,
+            &mut self.dummy_f16,
             false,
             false,
         );
@@ -858,66 +897,76 @@ impl GarmentNetwork {
             max_deg: graph.max_deg as u32,
         };
         batch.set_pipeline(&self.p_neighbor_mean);
-        batch.set_buffer(0, &self.buf_a);
-        batch.set_buffer(1, &graph.indices);
-        batch.set_buffer(2, &graph.degree);
-        batch.set_buffer(3, &self.buf_c);
+        batch.set_buffer_read(0, &self.buf_a);
+        batch.set_buffer_read(1, &graph.indices);
+        batch.set_buffer_read(2, &graph.degree);
+        batch.set_buffer_write(3, &mut self.buf_c);
         batch.set_bytes(4, &nb_p);
         batch.dispatch_1d(n * 24, 128);
 
         // 5. projection(neighbors) -> buf_a; fused norm2(buf_a + x) -> buf_c, save residual
-        self.encode_gemm(
+        encode_gemm_f16(
+            &self.p_gemm_f16,
+            n,
             batch,
             &self.buf_c,
             &self.proj_wt,
             &self.proj_b,
-            &self.buf_a,
+            &mut self.buf_a,
             WIDTH,
             WIDTH,
             0,
         );
 
-        self.encode_norm(
+        encode_norm_f16(
+            &self.p_normalize,
+            n,
             batch,
             &self.buf_a,
             &self.buf_b,
             &self.norm2_w,
             &self.norm2_b,
-            &self.buf_c,
-            &self.residual,
+            &mut self.buf_c,
+            &mut self.residual,
             true,
             true,
         );
 
         // 6. MLP: 96 -> 384 (GELU) -> 96; fused output_norm(mlp2 + residual) -> buf_a (hidden)
-        self.encode_gemm(
+        encode_gemm_f16(
+            &self.p_gemm_f16,
+            n,
             batch,
             &self.buf_c,
             &self.mlp0_wt,
             &self.mlp0_b,
-            &self.mlp_hidden,
+            &mut self.mlp_hidden,
             WIDTH,
             MLP_WIDTH,
             2,
         );
-        self.encode_gemm(
+        encode_gemm_f16(
+            &self.p_gemm_f16,
+            n,
             batch,
             &self.mlp_hidden,
             &self.mlp2_wt,
             &self.mlp2_b,
-            &self.buf_b,
+            &mut self.buf_b,
             MLP_WIDTH,
             WIDTH,
             0,
         );
-        self.encode_norm(
+        encode_norm_f16(
+            &self.p_normalize,
+            n,
             batch,
             &self.buf_b,
             &self.residual,
             &self.out_norm_w,
             &self.out_norm_b,
-            &self.buf_a, // hidden
-            &self.dummy_f16,
+            &mut self.buf_a, // hidden
+            &mut self.dummy_f16,
             true,
             false,
         );
@@ -925,65 +974,67 @@ impl GarmentNetwork {
         // 7. FP32 global pooling -> pooled[96] -> FP32 scale_head -> log_scale_out
         if n >= 8192 {
             batch.set_pipeline(&self.p_pool_rows);
-            batch.set_buffer(0, &self.buf_a);
-            batch.set_buffer(1, &self.pool_partial);
+            batch.set_buffer_read(0, &self.buf_a);
+            batch.set_buffer_write(1, &mut self.pool_partial);
             batch.set_bytes(2, &n_u32);
             batch.dispatch_1d(1024 * 24, 128);
 
             batch.set_pipeline(&self.p_pool_blocks);
-            batch.set_buffer(0, &self.pool_partial);
-            batch.set_buffer(1, &self.pool_sums);
+            batch.set_buffer_read(0, &self.pool_partial);
+            batch.set_buffer_write(1, &mut self.pool_sums);
             batch.dispatch_1d(32 * WIDTH * 32, 128);
 
             batch.set_pipeline(&self.p_pool_fin);
-            batch.set_buffer(0, &self.pool_sums);
-            batch.set_buffer(1, &self.pooled);
+            batch.set_buffer_read(0, &self.pool_sums);
+            batch.set_buffer_write(1, &mut self.pooled);
             batch.set_bytes(2, &n_u32);
             batch.dispatch_1d(WIDTH, 96);
         } else {
             batch.set_pipeline(&self.p_pool_small);
-            batch.set_buffer(0, &self.buf_a);
-            batch.set_buffer(1, &self.pooled);
+            batch.set_buffer_read(0, &self.buf_a);
+            batch.set_buffer_write(1, &mut self.pooled);
             batch.set_bytes(2, &n_u32);
             batch.dispatch_1d(WIDTH, 96);
         }
 
         batch.set_pipeline(&self.p_scale_head);
-        batch.set_buffer(0, &self.pooled);
-        batch.set_buffer(1, &self.scale0_w);
-        batch.set_buffer(2, &self.scale0_b);
-        batch.set_buffer(3, &self.scale2_w);
-        batch.set_buffer(4, &self.scale2_b);
-        batch.set_buffer(5, log_scale_in);
-        batch.set_buffer(6, log_scale_out);
+        batch.set_buffer_read(0, &self.pooled);
+        batch.set_buffer_read(1, &self.scale0_w);
+        batch.set_buffer_read(2, &self.scale0_b);
+        batch.set_buffer_read(3, &self.scale2_w);
+        batch.set_buffer_read(4, &self.scale2_b);
+        batch.set_buffer_read(5, log_scale_in);
+        batch.set_buffer_write(6, log_scale_out);
         batch.dispatch_threadgroups((1, 1, 1), (96, 1, 1));
 
         // 8. Direction head: 96 -> 96 (SiLU) -> 3 (tanh) * exp(log_scale_out) -> update_out
-        self.encode_gemm(
+        encode_gemm_f16(
+            &self.p_gemm_f16,
+            n,
             batch,
             &self.buf_a,
             &self.dir0_wt,
             &self.dir0_b,
-            &self.buf_b,
+            &mut self.buf_b,
             WIDTH,
             WIDTH,
             1,
         );
 
         batch.set_pipeline(&self.p_lin_96_3_tanh);
-        batch.set_buffer(0, &self.buf_b);
-        batch.set_buffer(1, &self.dir2_w);
-        batch.set_buffer(2, &self.dir2_b);
-        batch.set_buffer(3, log_scale_out);
-        batch.set_buffer(4, update_out);
+        batch.set_buffer_read(0, &self.buf_b);
+        batch.set_buffer_read(1, &self.dir2_w);
+        batch.set_buffer_read(2, &self.dir2_b);
+        batch.set_buffer_read(3, log_scale_out);
+        batch.set_buffer_write(4, update_out);
         batch.set_bytes(5, &n_u32);
         batch.dispatch_1d(n * 32, 256);
     }
 
-    /// Synchronous convenience wrapper for tests and isolated network benchmarking.
+    /// Synchronous convenience wrapper for tests and isolated network benchmarking (validates all buffer lengths).
     #[allow(clippy::too_many_arguments)]
     pub fn forward_sync(
-        &self,
+        &mut self,
         gpu: &GpuDevice,
         gradient: &Buffer<f32>,
         prev_grad: &Buffer<f32>,
@@ -991,10 +1042,22 @@ impl GarmentNetwork {
         log_scale_in: &Buffer<f32>,
         pinned: &Buffer<u8>,
         graph: &GpuGraph,
-        update_out: &Buffer<f32>,
-        raw_out: &Buffer<f32>,
-        log_scale_out: &Buffer<f32>,
+        update_out: &mut Buffer<f32>,
+        raw_out: &mut Buffer<f32>,
+        log_scale_out: &mut Buffer<f32>,
     ) -> Result<()> {
+        validate_network_io(
+            self.n_vertices,
+            gradient,
+            prev_grad,
+            prev_update,
+            log_scale_in,
+            pinned,
+            graph,
+            update_out,
+            raw_out,
+            log_scale_out,
+        )?;
         submit_sync(gpu, |batch| {
             self.encode_forward(
                 batch,
@@ -1011,4 +1074,65 @@ impl GarmentNetwork {
             Ok(())
         })
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_gemm_f16(
+    p_gemm_f16: &Pipeline,
+    n_vertices: usize,
+    batch: &mut CommandBatch,
+    a: &Buffer<f16>,
+    b: &Buffer<f16>,
+    bias: &Buffer<f16>,
+    c: &mut Buffer<f16>,
+    k: usize,
+    n: usize,
+    act: u32,
+) {
+    let gp = GemmF16Params {
+        m: n_vertices as u32,
+        k: k as u32,
+        n: n as u32,
+        act,
+    };
+    batch.set_pipeline(p_gemm_f16);
+    batch.set_buffer_read(0, a);
+    batch.set_buffer_read(1, b);
+    batch.set_buffer_read(2, bias);
+    batch.set_buffer_write(3, c);
+    batch.set_bytes(4, &gp);
+    let gx = n.div_ceil(32);
+    let gy = n_vertices.div_ceil(32);
+    batch.dispatch_threadgroups((gx, gy, 1), (128, 1, 1));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_norm_f16(
+    p_normalize: &Pipeline,
+    n_vertices: usize,
+    batch: &mut CommandBatch,
+    x: &Buffer<f16>,
+    skip: &Buffer<f16>,
+    weight: &Buffer<f16>,
+    bias: &Buffer<f16>,
+    out: &mut Buffer<f16>,
+    residual: &mut Buffer<f16>,
+    add_skip: bool,
+    save_residual: bool,
+) {
+    let np = NormParams {
+        n_vertices: n_vertices as u32,
+        add_skip: u32::from(add_skip),
+        save_residual: u32::from(save_residual),
+        eps: 1.0e-5,
+    };
+    batch.set_pipeline(p_normalize);
+    batch.set_buffer_read(0, x);
+    batch.set_buffer_read(1, skip);
+    batch.set_buffer_read(2, weight);
+    batch.set_buffer_read(3, bias);
+    batch.set_buffer_write(4, out);
+    batch.set_buffer_write(5, residual);
+    batch.set_bytes(6, &np);
+    batch.dispatch_1d(n_vertices * 32, 256);
 }

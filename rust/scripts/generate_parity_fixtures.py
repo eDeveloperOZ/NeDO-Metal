@@ -12,7 +12,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
-import shutil
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -64,11 +64,57 @@ def run_dat_ref(x, y, ref, faces, edges, vt, ee):
     return frac.numpy(), yw.numpy(), bool(refr.numpy()[0])
 
 
-def generate(data_dir: Path, root: Path):
-    if root.exists():
-        shutil.rmtree(root)
-    root.mkdir(parents=True, exist_ok=True)
+MARKER_FILE = ".nedo_rust_parity_fixtures"
+
+
+def _validate_output_target(dest: Path, overwrite: bool):
+    if not dest.exists():
+        return
+    if not dest.is_dir():
+        raise FileExistsError(f"Output path exists and is not a directory: {dest}")
+    entries = list(dest.iterdir())
+    if not entries:
+        return
+    if not overwrite:
+        raise FileExistsError(
+            f"Output directory '{dest}' already exists and is non-empty "
+            f"(pass --overwrite to replace a previously generated fixture directory)"
+        )
+    if not (dest / MARKER_FILE).is_file():
+        raise RuntimeError(
+            f"Refusing to overwrite '{dest}': missing marker file '{MARKER_FILE}' "
+            f"(this directory does not appear to be a parity fixture directory)"
+        )
+
+
+def generate(data_dir: Path, destination: Path, overwrite: bool = False):
+    destination = destination.resolve()
+    _validate_output_target(destination, overwrite)
+    destination.parent.mkdir(parents=True, exist_ok=True)
     mx.set_default_device(mx.gpu)
+
+    with TemporaryDirectory(dir=destination.parent, prefix=".nedo-parity-stage-") as tmp:
+        root = Path(tmp) / "fixtures"
+        root.mkdir(parents=True, exist_ok=False)
+        _generate_into(data_dir, root)
+        (root / MARKER_FILE).write_text("nedo-metal-rs parity fixtures\n")
+
+        # Publish staged directory safely: move any old marker-verified target aside first,
+        # rename staged fixtures into place, then clean up the old backup.
+        backup = None
+        if destination.exists():
+            backup = Path(tmp) / "old_fixtures"
+            destination.rename(backup)
+        try:
+            root.rename(destination)
+        except Exception:
+            if backup is not None and backup.exists() and not destination.exists():
+                backup.rename(destination)
+            raise
+    print(f"Parity fixtures written to {destination}")
+
+
+def _generate_into(data_dir: Path, root: Path):
 
     # 0. Checkpoint file & per-tensor SHA-256 identity
     net32 = load_optimizer(Optimizer)
@@ -342,7 +388,6 @@ def generate(data_dir: Path, root: Path):
     # 8. Python 30-step two-layers rollout for live trajectory parity comparison
     d7 = root / "py_rollout_30"
     run_two_layers_py(data_dir, d7, iterations=5, steps=30, backend="metal")
-    print(f"Parity fixtures written to {root}")
 
 
 if __name__ == "__main__":
@@ -353,5 +398,10 @@ if __name__ == "__main__":
     parser.add_argument(
         "--output", type=Path, default=Path("/tmp/nedo_parity_fixtures")
     )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help=f"Replace an existing fixture directory (requires {MARKER_FILE} marker or empty dir)",
+    )
     args = parser.parse_args()
-    generate(args.data, args.output)
+    generate(args.data, args.output, overwrite=args.overwrite)

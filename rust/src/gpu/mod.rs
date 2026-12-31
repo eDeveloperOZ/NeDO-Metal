@@ -1,14 +1,46 @@
 //! Safe Metal GPU abstraction isolating all Objective-C / Metal FFI `unsafe` code.
 //!
 //! # Soundness Model
-//! - All GPU work executes strictly synchronously via [`submit_sync`], which encodes a
-//!   [`CommandBatch`], commits it, and blocks on `waitUntilCompleted()` before returning.
-//! - Because no GPU command buffer is ever left in flight after [`submit_sync`] returns,
-//!   CPU shared-memory access via [`Buffer::as_slice`] / [`Buffer::as_mut_slice`] can never
-//!   data-race with an executing GPU kernel.
+//! - All GPU work executes strictly synchronously via crate-internal [`submit_sync`], which
+//!   encodes a [`CommandBatch`], commits it, and blocks on `waitUntilCompleted()` before returning.
+//! - Low-level shader compilation and untyped Metal command encoding (`compile_library`, `pipeline`,
+//!   `CommandBatch`, `submit_sync`) are `pub(crate)`, so external safe code can only invoke vetted
+//!   crate shaders through typed APIs that require `&mut Buffer<T>` for every GPU-written output.
+//! - Inside the crate, [`CommandBatch`] separates read-only [`CommandBatch::set_buffer_read`]
+//!   (`&Buffer<T>`) from writable [`CommandBatch::set_buffer_write`] (`&mut Buffer<T>`), so Rust's
+//!   borrow checker statically prevents aliasing a live CPU slice (`Buffer::as_slice`) with a
+//!   GPU write.
 //! - [`CommandBatch`] retains strong references to every bound `MTLBuffer` until after GPU
 //!   completion, and its [`Drop`] impl guarantees `endEncoding()` is always called even on
 //!   early error returns or unwinds.
+//!
+//! ```compile_fail
+//! use nedo_metal_rs::gpu::GpuDevice;
+//! use nedo_metal_rs::network::{Fp32Network, GpuGraph, GpuHistory};
+//! use nedo_metal_rs::weights::{CheckpointWeights, default_checkpoint_path};
+//!
+//! # fn main() -> anyhow::Result<()> {
+//! let mut gpu = GpuDevice::new()?;
+//! let weights = CheckpointWeights::load(&default_checkpoint_path()?)?;
+//! let mut net = Fp32Network::new(&mut gpu, &weights, 2)?;
+//! let graph = GpuGraph::from_edges(&gpu, &[[0, 1]], 2)?;
+//! let hist = GpuHistory::initial(&gpu, 2)?;
+//! let grad = gpu.alloc_zeroed::<f32>(6)?;
+//! let pinned = gpu.alloc_zeroed::<u8>(2)?;
+//! let mut update_out = gpu.alloc_zeroed::<f32>(6)?;
+//! let mut raw_out = gpu.alloc_zeroed::<f32>(6)?;
+//! let mut ls_out = gpu.alloc_zeroed::<f32>(3)?;
+//!
+//! // Holding a live CPU slice view across a GPU write is rejected at compile time:
+//! let view = update_out.as_slice();
+//! net.forward_sync(
+//!     &gpu, &grad, &hist.prev_grad, &hist.prev_update, &hist.log_scale,
+//!     &pinned, &graph, &mut update_out, &mut raw_out, &mut ls_out,
+//! )?;
+//! println!("{:?}", view);
+//! # Ok(())
+//! # }
+//! ```
 
 use std::collections::HashMap;
 use std::marker::PhantomData;
@@ -55,10 +87,22 @@ impl GpuDevice {
         self.device.name().to_string()
     }
 
+    /// Compile all 7 bundled NeDO-Metal shader libraries under explicit safe math mode.
+    pub fn compile_all_bundled_shaders(&mut self) -> Result<()> {
+        self.compile_library("network_fp32", crate::network::NETWORK_FP32_SHADER)?;
+        self.compile_library("network_fp16", crate::network::NETWORK_FP16_SHADER)?;
+        self.compile_library("elastic", crate::hanging_cloth::ELASTIC_SHADER)?;
+        self.compile_library("gpu_forces", crate::two_layers::GPU_FORCES_SHADER)?;
+        self.compile_library("search", crate::two_layers::SEARCH_SHADER)?;
+        self.compile_library("resident_dat", crate::two_layers::RESIDENT_DAT_SHADER)?;
+        self.compile_library("body_query", crate::body_bvh::BODY_QUERY_SHADER)?;
+        Ok(())
+    }
+
     /// Compile a Metal Shading Language source string at runtime with explicit safe math mode
     /// (`MTLMathMode::Safe` on macOS 15+, falling back to `fastMathEnabled = false` on macOS 14)
     /// and register it under `lib_name`.
-    pub fn compile_library(&mut self, lib_name: &str, source: &str) -> Result<()> {
+    pub(crate) fn compile_library(&mut self, lib_name: &str, source: &str) -> Result<()> {
         if self.libraries.contains_key(lib_name) {
             return Ok(());
         }
@@ -86,7 +130,7 @@ impl GpuDevice {
     }
 
     /// Retrieve (or build and cache) a compute pipeline state for `fn_name` inside `lib_name`.
-    pub fn pipeline(&mut self, lib_name: &str, fn_name: &str) -> Result<Pipeline> {
+    pub(crate) fn pipeline(&mut self, lib_name: &str, fn_name: &str) -> Result<Pipeline> {
         let key = (lib_name.to_string(), fn_name.to_string());
         if !self.pipelines.contains_key(&key) {
             let lib = self
@@ -182,18 +226,8 @@ impl GpuDevice {
 
 /// Handle to a compiled Metal compute pipeline state.
 #[derive(Clone)]
-pub struct Pipeline {
+pub(crate) struct Pipeline {
     pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-}
-
-impl Pipeline {
-    pub fn max_total_threads_per_threadgroup(&self) -> usize {
-        self.pso.maxTotalThreadsPerThreadgroup()
-    }
-
-    pub fn thread_execution_width(&self) -> usize {
-        self.pso.threadExecutionWidth()
-    }
 }
 
 /// Safe typed wrapper around a `StorageModeShared` Metal buffer.
@@ -234,7 +268,7 @@ impl<T: Pod> Buffer<T> {
         Ok(())
     }
 
-    /// View buffer contents on CPU (sound because all GPU execution is synchronous).
+    /// View buffer contents on CPU (sound because all GPU writes require `&mut Buffer<T>` and run synchronously).
     pub fn as_slice(&self) -> &[T] {
         if self.len == 0 {
             return &[];
@@ -242,7 +276,7 @@ impl<T: Pod> Buffer<T> {
         let bytes = self.byte_len();
         assert!(self.len <= self.cap && bytes <= self.alloc_bytes);
         let ptr = self.raw.contents().as_ptr() as *const T;
-        assert_eq!((ptr as usize) % std::mem::align_of::<T>(), 0);
+        assert!((ptr as usize).is_multiple_of(std::mem::align_of::<T>()));
         // SAFETY: Buffer is `StorageModeShared`, no GPU command buffer is in flight, pointer is
         // aligned for `T: Pod`, and `self.len * size_of::<T>() <= self.alloc_bytes <= isize::MAX`.
         unsafe { std::slice::from_raw_parts(ptr, self.len) }
@@ -256,7 +290,7 @@ impl<T: Pod> Buffer<T> {
         let bytes = self.byte_len();
         assert!(self.len <= self.cap && bytes <= self.alloc_bytes);
         let ptr = self.raw.contents().as_ptr() as *mut T;
-        assert_eq!((ptr as usize) % std::mem::align_of::<T>(), 0);
+        assert!((ptr as usize).is_multiple_of(std::mem::align_of::<T>()));
         // SAFETY: Buffer is `StorageModeShared`, uniquely borrowed via `&mut self`, no GPU command
         // buffer is in flight, pointer is aligned for `T: Pod`, and byte range is in bounds.
         unsafe { std::slice::from_raw_parts_mut(ptr, self.len) }
@@ -295,8 +329,8 @@ impl<T: Pod> Buffer<T> {
 }
 
 /// Command batch encoding one or more Metal compute dispatches into a single command buffer.
-/// Created exclusively inside [`submit_sync`]; guarantees `endEncoding()` via `Drop`.
-pub struct CommandBatch {
+/// Crate-internal and created exclusively inside [`submit_sync`]; guarantees `endEncoding()` via `Drop`.
+pub(crate) struct CommandBatch {
     cmd: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
     encoder: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
     retained_buffers: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
@@ -313,30 +347,43 @@ impl Drop for CommandBatch {
 }
 
 impl CommandBatch {
-    pub fn set_pipeline(&mut self, pipeline: &Pipeline) {
+    pub(crate) fn set_pipeline(&mut self, pipeline: &Pipeline) {
         self.encoder.setComputePipelineState(&pipeline.pso);
     }
 
-    pub fn set_buffer<T: Pod>(&mut self, index: usize, buffer: &Buffer<T>) {
+    /// Bind a read-only GPU buffer at `index` (offset 0).
+    pub(crate) fn set_buffer_read<T: Pod>(&mut self, index: usize, buffer: &Buffer<T>) {
         self.retained_buffers.push(buffer.raw.clone());
-        // SAFETY: `buffer.raw` is retained in `self.retained_buffers` until after GPU completion
-        // and offset 0 is always within `buffer.alloc_bytes >= 4`.
+        // SAFETY: `buffer.raw` is retained until GPU completion and offset 0 is always valid.
         unsafe {
             self.encoder
                 .setBuffer_offset_atIndex(Some(&buffer.raw), 0, index);
         }
     }
 
-    pub fn set_buffer_offset<T: Pod>(
+    /// Bind a writable GPU buffer at `index` (offset 0). Taking `&mut Buffer<T>` ensures
+    /// Rust's borrow checker statically forbids any live CPU slice alias during the GPU write.
+    pub(crate) fn set_buffer_write<T: Pod>(&mut self, index: usize, buffer: &mut Buffer<T>) {
+        self.retained_buffers.push(buffer.raw.clone());
+        // SAFETY: `buffer.raw` is uniquely borrowed and retained until GPU completion.
+        unsafe {
+            self.encoder
+                .setBuffer_offset_atIndex(Some(&buffer.raw), 0, index);
+        }
+    }
+
+    /// Bind a read-only GPU buffer at a validated non-empty, aligned byte offset (`byte_offset < byte_len`).
+    #[allow(dead_code)]
+    pub(crate) fn set_buffer_offset_read<T: Pod>(
         &mut self,
         index: usize,
         buffer: &Buffer<T>,
         byte_offset: usize,
     ) -> Result<()> {
+        let byte_len = buffer.byte_len();
         ensure!(
-            byte_offset <= buffer.alloc_bytes,
-            "Buffer offset {byte_offset} out of bounds for buffer of {} bytes",
-            buffer.alloc_bytes
+            byte_offset < byte_len,
+            "Buffer offset {byte_offset} out of bounds for buffer of {byte_len} bytes"
         );
         ensure!(
             byte_offset.is_multiple_of(std::mem::align_of::<T>()),
@@ -344,7 +391,7 @@ impl CommandBatch {
             std::mem::align_of::<T>()
         );
         self.retained_buffers.push(buffer.raw.clone());
-        // SAFETY: `buffer.raw` is retained until GPU completion and `byte_offset` is validated.
+        // SAFETY: `buffer.raw` is retained until GPU completion and `byte_offset < byte_len`.
         unsafe {
             self.encoder
                 .setBuffer_offset_atIndex(Some(&buffer.raw), byte_offset, index);
@@ -352,7 +399,34 @@ impl CommandBatch {
         Ok(())
     }
 
-    pub fn set_bytes<T: Pod>(&mut self, index: usize, value: &T) {
+    /// Bind a writable GPU buffer at a validated non-empty, aligned byte offset (`byte_offset < byte_len`).
+    #[allow(dead_code)]
+    pub(crate) fn set_buffer_offset_write<T: Pod>(
+        &mut self,
+        index: usize,
+        buffer: &mut Buffer<T>,
+        byte_offset: usize,
+    ) -> Result<()> {
+        let byte_len = buffer.byte_len();
+        ensure!(
+            byte_offset < byte_len,
+            "Buffer offset {byte_offset} out of bounds for buffer of {byte_len} bytes"
+        );
+        ensure!(
+            byte_offset.is_multiple_of(std::mem::align_of::<T>()),
+            "Buffer offset {byte_offset} is not aligned to {}",
+            std::mem::align_of::<T>()
+        );
+        self.retained_buffers.push(buffer.raw.clone());
+        // SAFETY: `buffer.raw` is uniquely borrowed, retained until GPU completion, and offset is valid.
+        unsafe {
+            self.encoder
+                .setBuffer_offset_atIndex(Some(&buffer.raw), byte_offset, index);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_bytes<T: Pod>(&mut self, index: usize, value: &T) {
         let bytes = bytemuck::bytes_of(value);
         assert!(
             bytes.len() <= 4096,
@@ -368,7 +442,7 @@ impl CommandBatch {
     }
 
     /// Dispatch a 1D non-uniform grid of `threads` threads with threadgroup size `tg_size`.
-    pub fn dispatch_1d(&mut self, threads: usize, tg_size: usize) {
+    pub(crate) fn dispatch_1d(&mut self, threads: usize, tg_size: usize) {
         if threads == 0 {
             return;
         }
@@ -386,7 +460,7 @@ impl CommandBatch {
     }
 
     /// Dispatch explicit threadgroups `(gx, gy, gz)` of size `(tx, ty, tz)`.
-    pub fn dispatch_threadgroups(
+    pub(crate) fn dispatch_threadgroups(
         &mut self,
         groups: (usize, usize, usize),
         threads_per_group: (usize, usize, usize),
@@ -423,7 +497,7 @@ impl CommandBatch {
 /// Encode a compute batch, commit it, and block until GPU completion inside an autorelease pool.
 /// If `encode` returns an error or panics, [`CommandBatch::drop`] ends the encoder cleanly
 /// without committing.
-pub fn submit_sync<F>(gpu: &GpuDevice, encode: F) -> Result<()>
+pub(crate) fn submit_sync<F>(gpu: &GpuDevice, encode: F) -> Result<()>
 where
     F: FnOnce(&mut CommandBatch) -> Result<()>,
 {
@@ -432,4 +506,32 @@ where
         encode(&mut batch)?;
         batch.commit_and_wait()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_buffer_offset_rejects_end_and_misaligned_and_drop_ends_encoder() {
+        let gpu = GpuDevice::new().expect("Metal device required");
+        let mut buf = gpu.alloc_zeroed::<f32>(4).unwrap(); // 16 bytes
+        let empty = gpu.alloc_zeroed::<f32>(0).unwrap();
+
+        // Early error inside submit_sync must end encoding cleanly via Drop without aborting.
+        let res = submit_sync(&gpu, |batch| {
+            // offset == byte_len must be rejected
+            assert!(batch.set_buffer_offset_read(0, &buf, 16).is_err());
+            assert!(batch.set_buffer_offset_write(0, &mut buf, 16).is_err());
+            // misaligned offset must be rejected
+            assert!(batch.set_buffer_offset_read(0, &buf, 2).is_err());
+            // empty buffer has byte_len == 0, so even offset 0 is rejected for offset binding
+            assert!(batch.set_buffer_offset_read(0, &empty, 0).is_err());
+            // valid in-bounds aligned offset succeeds
+            assert!(batch.set_buffer_offset_read(0, &buf, 12).is_ok());
+            assert!(batch.set_buffer_offset_write(1, &mut buf, 4).is_ok());
+            bail!("intentional error to test CommandBatch::drop")
+        });
+        assert!(res.is_err());
+    }
 }

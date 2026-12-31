@@ -267,11 +267,11 @@ fn main() -> Result<()> {
             BenchTarget::Network { data, runs } => {
                 fetch_two_layers(&data)?;
                 let scene = load_two_layers_sequence(&data)?;
-                let (net, graph, pinned, samples) =
+                let (mut net, graph, pinned, samples) =
                     capture_first_step_network_inputs(&mut gpu, &scene, &weights)?;
-                let update_out = gpu.alloc_zeroed::<f32>(scene.n_vertices * 3)?;
-                let raw_out = gpu.alloc_zeroed::<f32>(scene.n_vertices * 3)?;
-                let log_scale_out = gpu.alloc_zeroed::<f32>(3)?;
+                let mut update_out = gpu.alloc_zeroed::<f32>(scene.n_vertices * 3)?;
+                let mut raw_out = gpu.alloc_zeroed::<f32>(scene.n_vertices * 3)?;
+                let mut log_scale_out = gpu.alloc_zeroed::<f32>(3)?;
 
                 // Warmup one full 5-call replay.
                 for s in &samples {
@@ -283,9 +283,9 @@ fn main() -> Result<()> {
                         &s.log_scale,
                         &pinned,
                         &graph,
-                        &update_out,
-                        &raw_out,
-                        &log_scale_out,
+                        &mut update_out,
+                        &mut raw_out,
+                        &mut log_scale_out,
                     )?;
                 }
 
@@ -301,9 +301,9 @@ fn main() -> Result<()> {
                             &s.log_scale,
                             &pinned,
                             &graph,
-                            &update_out,
-                            &raw_out,
-                            &log_scale_out,
+                            &mut update_out,
+                            &mut raw_out,
+                            &mut log_scale_out,
                         )?;
                     }
                     timings.push(start.elapsed().as_secs_f64() * 1000.0);

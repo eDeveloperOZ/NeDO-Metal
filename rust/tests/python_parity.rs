@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 use nedo_metal_rs::body_bvh::MovingBodyBvh;
-use nedo_metal_rs::gpu::{GpuDevice, submit_sync};
+use nedo_metal_rs::gpu::GpuDevice;
 use nedo_metal_rs::network::{Fp32Network, GarmentNetwork, GpuGraph, GpuHistory};
 use nedo_metal_rs::npy::read_npy;
 use nedo_metal_rs::scene::{compute_rest_geometry, hanging_cloth, load_two_layers_sequence};
@@ -117,7 +117,7 @@ fn parity_1_hanging_cloth_first_step_30_updates() {
     let mut gpu = GpuDevice::new().unwrap();
     let weights = CheckpointWeights::load(&default_checkpoint_path().unwrap()).unwrap();
     let cloth = hanging_cloth(17).unwrap();
-    let net = Fp32Network::new(&mut gpu, &weights, cloth.n_vertices).unwrap();
+    let mut net = Fp32Network::new(&mut gpu, &weights, cloth.n_vertices).unwrap();
     let graph = GpuGraph::from_edges(&gpu, &cloth.geom.edges, cloth.n_vertices).unwrap();
     let pinned = gpu.buffer_from_slice(&cloth.pinned).unwrap();
 
@@ -125,9 +125,9 @@ fn parity_1_hanging_cloth_first_step_30_updates() {
     let mut pg_b = gpu.alloc_zeroed::<f32>(cloth.n_vertices * 3).unwrap();
     let mut pu_b = gpu.alloc_zeroed::<f32>(cloth.n_vertices * 3).unwrap();
     let mut ls_in_b = gpu.alloc_zeroed::<f32>(3).unwrap();
-    let u_out = gpu.alloc_zeroed::<f32>(cloth.n_vertices * 3).unwrap();
-    let raw_out = gpu.alloc_zeroed::<f32>(cloth.n_vertices * 3).unwrap();
-    let ls_out = gpu.alloc_zeroed::<f32>(3).unwrap();
+    let mut u_out = gpu.alloc_zeroed::<f32>(cloth.n_vertices * 3).unwrap();
+    let mut raw_out = gpu.alloc_zeroed::<f32>(cloth.n_vertices * 3).unwrap();
+    let mut ls_out = gpu.alloc_zeroed::<f32>(3).unwrap();
 
     let mut max_u = 0.0_f32;
     let mut max_raw = 0.0_f32;
@@ -139,7 +139,7 @@ fn parity_1_hanging_cloth_first_step_30_updates() {
         ls_in_b.write_slice(&read_npy(&dir.join(format!("ls_in_{it}.npy"))).unwrap().into_f32().unwrap().1);
 
         net.forward_sync(
-            &gpu, &g_b, &pg_b, &pu_b, &ls_in_b, &pinned, &graph, &u_out, &raw_out, &ls_out,
+            &gpu, &g_b, &pg_b, &pu_b, &ls_in_b, &pinned, &graph, &mut u_out, &mut raw_out, &mut ls_out,
         )
         .unwrap();
 
@@ -164,7 +164,7 @@ fn parity_2_recurrent_16_iterations_free_and_two_pins() {
     let weights = CheckpointWeights::load(&default_checkpoint_path().unwrap()).unwrap();
     let edges = [[0, 1], [0, 2], [1, 2], [1, 3], [2, 3], [3, 4]];
     let count = 6usize;
-    let net = Fp32Network::new(&mut gpu, &weights, count).unwrap();
+    let mut net = Fp32Network::new(&mut gpu, &weights, count).unwrap();
     let graph = GpuGraph::from_edges(&gpu, &edges, count).unwrap();
 
     let mut max_u = 0.0_f32;
@@ -193,9 +193,9 @@ fn parity_2_recurrent_16_iterations_free_and_two_pins() {
                 &hist.log_scale,
                 &pinned,
                 &graph,
-                &u_out,
-                &raw_out,
-                &ls_out,
+                &mut u_out,
+                &mut raw_out,
+                &mut ls_out,
             )
             .unwrap();
 
@@ -235,15 +235,15 @@ fn parity_3_garment_rest_geometry_pairs_and_network() {
         let hist = GpuHistory::initial(&gpu, count).unwrap();
         let graph = GpuGraph::from_raw(&gpu, &idx, &deg, count, 12).unwrap();
         let pinned = gpu.alloc_zeroed::<u8>(count).unwrap();
-        let net = GarmentNetwork::new(&mut gpu, &weights, count).unwrap();
+        let mut net = GarmentNetwork::new(&mut gpu, &weights, count).unwrap();
 
         let gb = gpu.buffer_from_slice(&g).unwrap();
         let pgb = gpu.buffer_from_slice(&pg).unwrap();
         let pub_ = gpu.buffer_from_slice(&pu).unwrap();
-        let uo = gpu.alloc_zeroed::<f32>(count * 3).unwrap();
-        let ro = gpu.alloc_zeroed::<f32>(count * 3).unwrap();
-        let lso = gpu.alloc_zeroed::<f32>(3).unwrap();
-        net.forward_sync(&gpu, &gb, &pgb, &pub_, &hist.log_scale, &pinned, &graph, &uo, &ro, &lso)
+        let mut uo = gpu.alloc_zeroed::<f32>(count * 3).unwrap();
+        let mut ro = gpu.alloc_zeroed::<f32>(count * 3).unwrap();
+        let mut lso = gpu.alloc_zeroed::<f32>(3).unwrap();
+        net.forward_sync(&gpu, &gb, &pgb, &pub_, &hist.log_scale, &pinned, &graph, &mut uo, &mut ro, &mut lso)
             .unwrap();
 
         let (max_u, rms_u) = assert_allclose(&format!("tile_{count}_u"), uo.as_slice(), &ref_u, 1e-6, 1e-4);
@@ -309,24 +309,45 @@ fn parity_3_garment_rest_geometry_pairs_and_network() {
         }
     }
     solver.body.prepare_body(&gpu, &solver.x_prev, &body0, &body1).unwrap();
-    submit_sync(&gpu, |batch| {
-        solver.dat.encode_project(
-            batch, &solver.x_prev, &solver.inertial, &solver.reference,
-            &solver.vt.ids, &solver.ee.ids,
-            &solver.vt.left, &solver.vt.right, solver.vt.n_pairs,
-            &solver.ee.left, &solver.ee.right, solver.ee.n_pairs,
-            &solver.candidate, GAMMA * QUERY_RADIUS * 0.5, GAMMA,
-        );
-        solver.forces.encode_evaluate(
-            batch, &solver.candidate, &solver.inertial, &solver.x_prev,
-            &solver.body.points_buf, &solver.body.motion_buf, &solver.body.normals_buf,
-            &solver.vt.left, &solver.vt.right, solver.vt.n_pairs,
-            &solver.ee.left, &solver.ee.right, solver.ee.n_pairs,
-            &solver.grad,
-        );
-        Ok(())
-    })
-    .unwrap();
+    solver
+        .dat
+        .project_sync(
+            &gpu,
+            &solver.x_prev,
+            &solver.inertial,
+            &solver.reference,
+            &solver.vt.ids,
+            &solver.ee.ids,
+            &solver.vt.left,
+            &solver.vt.right,
+            solver.vt.n_pairs,
+            &solver.ee.left,
+            &solver.ee.right,
+            solver.ee.n_pairs,
+            &mut solver.candidate,
+            GAMMA * QUERY_RADIUS * 0.5,
+            GAMMA,
+        )
+        .unwrap();
+    solver
+        .forces
+        .evaluate_sync(
+            &gpu,
+            &solver.candidate,
+            &solver.inertial,
+            &solver.x_prev,
+            &solver.body.points_buf,
+            &solver.body.motion_buf,
+            &solver.body.normals_buf,
+            &solver.vt.left,
+            &solver.vt.right,
+            solver.vt.n_pairs,
+            &solver.ee.left,
+            &solver.ee.right,
+            solver.ee.n_pairs,
+            &mut solver.grad,
+        )
+        .unwrap();
     let ref_g0 = read_npy(&d4.join("g_0.npy")).unwrap().into_f32().unwrap().1;
     let (g0_max, g0_rms) = assert_allclose("real_init_grad_0", solver.grad.as_slice(), &ref_g0, 2e-6, 1e-5);
     println!("PARITY real-scene initial grad_0 PASS: max={g0_max:.3e}, rms={g0_rms:.3e}");
@@ -337,9 +358,9 @@ fn parity_3_garment_rest_geometry_pairs_and_network() {
     let mut pgb = gpu.alloc_zeroed::<f32>(n * 3).unwrap();
     let mut pub_ = gpu.alloc_zeroed::<f32>(n * 3).unwrap();
     let mut lsi = gpu.alloc_zeroed::<f32>(3).unwrap();
-    let uo = gpu.alloc_zeroed::<f32>(n * 3).unwrap();
-    let ro = gpu.alloc_zeroed::<f32>(n * 3).unwrap();
-    let lso = gpu.alloc_zeroed::<f32>(3).unwrap();
+    let mut uo = gpu.alloc_zeroed::<f32>(n * 3).unwrap();
+    let mut ro = gpu.alloc_zeroed::<f32>(n * 3).unwrap();
+    let mut lso = gpu.alloc_zeroed::<f32>(3).unwrap();
 
     let mut overall_max_u = 0.0_f32;
     let mut overall_rms_u = 0.0_f64;
@@ -351,7 +372,7 @@ fn parity_3_garment_rest_geometry_pairs_and_network() {
         lsi.write_slice(&read_npy(&d4.join(format!("ls_in_{it}.npy"))).unwrap().into_f32().unwrap().1);
         solver
             .network
-            .forward_sync(&gpu, &gb, &pgb, &pub_, &lsi, &solver.pinned, &solver.graph, &uo, &ro, &lso)
+            .forward_sync(&gpu, &gb, &pgb, &pub_, &lsi, &solver.pinned, &solver.graph, &mut uo, &mut ro, &mut lso)
             .unwrap();
         let ref_u = read_npy(&d4.join(format!("u_{it}.npy"))).unwrap().into_f32().unwrap().1;
         let ref_ls = read_npy(&d4.join(format!("ls_out_{it}.npy"))).unwrap().into_f32().unwrap().1;
@@ -526,14 +547,11 @@ fn parity_4_warp_body_query_forces_and_dat() {
     let vtb_b = gpu.buffer_from_slice(&vt_b).unwrap();
     let eea_b = gpu.buffer_from_slice(&[e0]).unwrap();
     let eeb_b = gpu.buffer_from_slice(&[e1]).unwrap();
-    let grad_out = gpu.alloc_zeroed::<f32>(n_verts * 3).unwrap();
-    submit_sync(&gpu, |batch| {
-        df.encode_evaluate(
-            batch, &xb, &ib, &pb, &ptb, &mob, &nrb, &vta_b, &vtb_b, vt_a.len(), &eea_b, &eeb_b, 1,
-            &grad_out,
-        );
-        Ok(())
-    })
+    let mut grad_out = gpu.alloc_zeroed::<f32>(n_verts * 3).unwrap();
+    df.evaluate_sync(
+        &gpu, &xb, &ib, &pb, &ptb, &mob, &nrb, &vta_b, &vtb_b, vt_a.len(), &eea_b, &eeb_b, 1,
+        &mut grad_out,
+    )
     .unwrap();
     let (df_err, _) = assert_allclose("device_forces_18", grad_out.as_slice(), &ref_grad, 3e-6, 2e-6);
     println!("PARITY DeviceForces (18 contacts + body + EE) PASS: max_err={df_err:.3e}");
@@ -548,7 +566,7 @@ fn parity_4_warp_body_query_forces_and_dat() {
     let d6 = fixtures_dir().join("resident_dat");
     let cases: Vec<DatCase> =
         serde_json::from_str(&std::fs::read_to_string(d6.join("meta.json")).unwrap()).unwrap();
-    let dat = ResidentDat::new(&mut gpu, 4, 1, 2).unwrap();
+    let mut dat = ResidentDat::new(&mut gpu, 4, 1, 2).unwrap();
     let f_b = gpu.buffer_from_slice(&[1i32, 2, 3]).unwrap();
     let e_b = gpu.buffer_from_slice(&[0i32, 1, 2, 3]).unwrap();
     let z_i = gpu.buffer_from_slice(&[0i32]).unwrap();
@@ -562,15 +580,12 @@ fn parity_4_warp_body_query_forces_and_dat() {
         let rpos = read_npy(&d6.join(format!("{}_pos.npy", c.tag))).unwrap().into_f32().unwrap().1;
         let cxb = gpu.buffer_from_slice(&cx).unwrap();
         let cyb = gpu.buffer_from_slice(&cy).unwrap();
-        let out = gpu.alloc_zeroed::<f32>(12).unwrap();
+        let mut out = gpu.alloc_zeroed::<f32>(12).unwrap();
         let (nvt, nee) = if c.is_vt { (1, 0) } else { (0, 1) };
-        submit_sync(&gpu, |batch| {
-            dat.encode_project(
-                batch, &cxb, &cyb, &cxb, &f_b, &e_b, &z_i, &z_i, nvt, &z_i, &one_i, nee, &out,
-                GAMMA * QUERY_RADIUS * 0.5, GAMMA,
-            );
-            Ok(())
-        })
+        dat.project_sync(
+            &gpu, &cxb, &cyb, &cxb, &f_b, &e_b, &z_i, &z_i, nvt, &z_i, &one_i, nee, &mut out,
+            GAMMA * QUERY_RADIUS * 0.5, GAMMA,
+        )
         .unwrap();
         max_frac_err = max_frac_err
             .max(assert_allclose(&format!("dat_frac_{}", c.tag), &dat.fractions_f32(), &rfrac, 1e-6, 1e-6).0);

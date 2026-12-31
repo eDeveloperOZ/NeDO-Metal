@@ -4,21 +4,19 @@ use std::path::PathBuf;
 
 use tempfile::TempDir;
 
-use nedo_metal_rs::body_bvh::{BODY_QUERY_SHADER, MovingBodyBvh, contact_plane};
-use nedo_metal_rs::gpu::{GpuDevice, submit_sync};
+use nedo_metal_rs::body_bvh::{MovingBodyBvh, contact_plane};
+use nedo_metal_rs::gpu::GpuDevice;
 use nedo_metal_rs::hanging_cloth::{
-    ELASTIC_SHADER, GpuElastic, HANGING_BULK, HANGING_MU, HANGING_SLOPE, bending_energy,
+    GpuElastic, HANGING_BULK, HANGING_MU, HANGING_SLOPE, bending_energy, eval_hinge_angles_gpu,
     simulate_hanging_cloth, stretching_energy, validate_hanging_rollout,
 };
-use nedo_metal_rs::network::{
-    Fp32Network, GarmentNetwork, GpuGraph, GpuHistory, NETWORK_FP16_SHADER, NETWORK_FP32_SHADER,
-};
+use nedo_metal_rs::network::{Fp32Network, GarmentNetwork, GpuGraph, GpuHistory};
 use nedo_metal_rs::npy::{StreamingNpyWriter, read_npy, write_npy};
 use nedo_metal_rs::render::{render_hanging_cloth, render_two_layers};
 use nedo_metal_rs::scene::{compute_rest_geometry, hanging_cloth, load_two_layers_sequence};
 use nedo_metal_rs::two_layers::{
-    DeviceForces, GAMMA, GPU_FORCES_SHADER, MetalPairs, QUERY_RADIUS, RESIDENT_DAT_SHADER,
-    ResidentDat, SEARCH_SHADER, run_two_layers,
+    DeviceForces, GAMMA, MetalPairs, QUERY_RADIUS, ResidentDat, eval_contact_boxes_overlap_gpu,
+    run_two_layers,
 };
 use nedo_metal_rs::weights::{CheckpointWeights, EXPECTED_TENSORS, default_checkpoint_path};
 
@@ -31,13 +29,7 @@ fn lcg_next(state: &mut u64) -> f32 {
 #[test]
 fn test_all_metal_shaders_compile_safe_math() {
     let mut gpu = GpuDevice::new().expect("Metal device required");
-    gpu.compile_library("network_fp32", NETWORK_FP32_SHADER).unwrap();
-    gpu.compile_library("network_fp16", NETWORK_FP16_SHADER).unwrap();
-    gpu.compile_library("elastic", ELASTIC_SHADER).unwrap();
-    gpu.compile_library("gpu_forces", GPU_FORCES_SHADER).unwrap();
-    gpu.compile_library("search", SEARCH_SHADER).unwrap();
-    gpu.compile_library("resident_dat", RESIDENT_DAT_SHADER).unwrap();
-    gpu.compile_library("body_query", BODY_QUERY_SHADER).unwrap();
+    gpu.compile_all_bundled_shaders().unwrap();
 }
 
 #[test]
@@ -63,7 +55,7 @@ fn test_analytical_stretch_and_bend_gradients_vs_finite_differences() {
         *v += 0.1 * lcg_next(&mut rng);
     }
 
-    let elastic = GpuElastic::new(
+    let mut elastic = GpuElastic::new(
         &mut gpu,
         scene.n_vertices,
         &scene.faces,
@@ -81,10 +73,10 @@ fn test_analytical_stretch_and_bend_gradients_vs_finite_differences() {
 
     let x_buf = gpu.buffer_from_slice(&x).unwrap();
     let zero_buf = gpu.alloc_zeroed::<f32>(x.len()).unwrap();
-    let grad_buf = gpu.alloc_zeroed::<f32>(x.len()).unwrap();
+    let mut grad_buf = gpu.alloc_zeroed::<f32>(x.len()).unwrap();
 
     // Mode 1: Stretching only
-    elastic.evaluate_sync(&gpu, &x_buf, &zero_buf, &grad_buf, 1).unwrap();
+    elastic.evaluate_sync(&gpu, &x_buf, &zero_buf, &mut grad_buf, 1).unwrap();
     let actual_stretch = grad_buf.read_vec();
     let eps = 0.001_f32;
     let mut max_stretch_err = 0.0_f64;
@@ -108,7 +100,7 @@ fn test_analytical_stretch_and_bend_gradients_vs_finite_differences() {
     }
 
     // Mode 2: Bending only
-    elastic.evaluate_sync(&gpu, &x_buf, &zero_buf, &grad_buf, 2).unwrap();
+    elastic.evaluate_sync(&gpu, &x_buf, &zero_buf, &mut grad_buf, 2).unwrap();
     let actual_bend = grad_buf.read_vec();
     let mut max_bend_err = 0.0_f64;
     for i in 0..x.len() {
@@ -133,8 +125,6 @@ fn test_analytical_stretch_and_bend_gradients_vs_finite_differences() {
 #[test]
 fn test_device_hinge_angles_at_float_rounding_boundaries() {
     let mut gpu = GpuDevice::new().unwrap();
-    gpu.compile_library("elastic", ELASTIC_SHADER).unwrap();
-    let p_probe = gpu.pipeline("elastic", "test_hinge_angles").unwrap();
 
     let base: &[[f32; 2]] = &[
         [0.6375910043716431_f64 as f32, 0.6818650364875793_f64 as f32],
@@ -157,20 +147,7 @@ fn test_device_hinge_angles_at_float_rounding_boundaries() {
         }
     }
     let count = pairs.len() / 2;
-    let op_buf = gpu.buffer_from_slice(&pairs).unwrap();
-    let out_buf = gpu.alloc_zeroed::<f32>(count).unwrap();
-    let c_u32 = count as u32;
-    submit_sync(&gpu, |batch| {
-        batch.set_pipeline(&p_probe);
-        batch.set_buffer(0, &op_buf);
-        batch.set_buffer(1, &out_buf);
-        batch.set_bytes(2, &c_u32);
-        batch.dispatch_1d(count, 64);
-        Ok(())
-    })
-    .unwrap();
-
-    let actual = out_buf.as_slice();
+    let actual = eval_hinge_angles_gpu(&mut gpu, &pairs).unwrap();
     for i in 0..count {
         let y = pairs[2 * i];
         let x = pairs[2 * i + 1];
@@ -398,28 +375,25 @@ fn test_resident_dat_preserves_layer_order_and_trust_budget() {
         target[3 * v + 1] -= 0.002;
     }
     let target_buf = gpu.buffer_from_slice(&target).unwrap();
-    let out_buf = gpu.alloc_zeroed::<f32>(rest.len()).unwrap();
-    let dat = ResidentDat::new(&mut gpu, 8, 4, geom.edges.len()).unwrap();
-    submit_sync(&gpu, |batch| {
-        dat.encode_project(
-            batch,
-            &rest_buf,
-            &target_buf,
-            &rest_buf,
-            &vt.ids,
-            &ee.ids,
-            &vt.left,
-            &vt.right,
-            nvt,
-            &ee.left,
-            &ee.right,
-            nee,
-            &out_buf,
-            GAMMA * QUERY_RADIUS * 0.5,
-            GAMMA,
-        );
-        Ok(())
-    })
+    let mut out_buf = gpu.alloc_zeroed::<f32>(rest.len()).unwrap();
+    let mut dat = ResidentDat::new(&mut gpu, 8, 4, geom.edges.len()).unwrap();
+    dat.project_sync(
+        &gpu,
+        &rest_buf,
+        &target_buf,
+        &rest_buf,
+        &vt.ids,
+        &ee.ids,
+        &vt.left,
+        &vt.right,
+        nvt,
+        &ee.left,
+        &ee.right,
+        nee,
+        &mut out_buf,
+        GAMMA * QUERY_RADIUS * 0.5,
+        GAMMA,
+    )
     .unwrap();
     let actual = out_buf.as_slice();
     let top_min_y = (4..8).map(|v| actual[3 * v + 1]).fold(f32::INFINITY, f32::min);
@@ -437,22 +411,19 @@ fn test_resident_dat_preserves_layer_order_and_trust_budget() {
     y[3] = -0.001;
     let f = vec![1i32, 2, 3];
     let e = vec![0i32, 1, 2, 3];
-    let dat2 = ResidentDat::new(&mut gpu, 4, 1, 2).unwrap();
+    let mut dat2 = ResidentDat::new(&mut gpu, 4, 1, 2).unwrap();
     let ref_b = gpu.buffer_from_slice(&base).unwrap();
     let x_b = gpu.buffer_from_slice(&x).unwrap();
     let y_b = gpu.buffer_from_slice(&y).unwrap();
     let f_b = gpu.buffer_from_slice(&f).unwrap();
     let e_b = gpu.buffer_from_slice(&e).unwrap();
     let empty_i = gpu.alloc_zeroed::<i32>(1).unwrap();
-    let out2 = gpu.alloc_zeroed::<f32>(12).unwrap();
+    let mut out2 = gpu.alloc_zeroed::<f32>(12).unwrap();
     let radius = GAMMA * QUERY_RADIUS * 0.5;
-    submit_sync(&gpu, |batch| {
-        dat2.encode_project(
-            batch, &x_b, &y_b, &ref_b, &f_b, &e_b, &empty_i, &empty_i, 0, &empty_i, &empty_i, 0,
-            &out2, radius, GAMMA,
-        );
-        Ok(())
-    })
+    dat2.project_sync(
+        &gpu, &x_b, &y_b, &ref_b, &f_b, &e_b, &empty_i, &empty_i, 0, &empty_i, &empty_i, 0,
+        &mut out2, radius, GAMMA,
+    )
     .unwrap();
     let res = out2.as_slice();
     assert!((res[0] - radius).abs() < 1e-6, "vertex 0 should clamp to trust radius");
@@ -463,21 +434,8 @@ fn test_resident_dat_preserves_layer_order_and_trust_budget() {
 #[test]
 fn test_force_culling_guard_and_npy_roundtrip() {
     let mut gpu = GpuDevice::new().unwrap();
-    gpu.compile_library("gpu_forces", GPU_FORCES_SHADER).unwrap();
-    let p_guard = gpu.pipeline("gpu_forces", "test_contact_boxes_overlap").unwrap();
-    let trans = gpu.buffer_from_slice(&[0.0_f32, 128.0_f32]).unwrap();
-    let keep = gpu.alloc_zeroed::<u8>(2).unwrap();
-    let count = 2u32;
-    submit_sync(&gpu, |batch| {
-        batch.set_pipeline(&p_guard);
-        batch.set_buffer(0, &trans);
-        batch.set_buffer(1, &keep);
-        batch.set_bytes(2, &count);
-        batch.dispatch_1d(2, 2);
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(keep.as_slice(), &[0u8, 1u8]);
+    let keep = eval_contact_boxes_overlap_gpu(&mut gpu, &[0.0_f32, 128.0_f32]).unwrap();
+    assert_eq!(keep, vec![0u8, 1u8]);
 
     // NPY write/read roundtrip & StreamingNpyWriter preallocation check
     let tmp_dir = TempDir::new().unwrap();
@@ -499,10 +457,49 @@ fn test_force_culling_guard_and_npy_roundtrip() {
     assert_eq!(pshape, vec![3, 2, 3]);
     assert_eq!(&pvals[..6], data.as_slice());
     assert!(pvals[6..].iter().all(|&v| v == 0.0));
+}
 
-    // Verify early error inside submit_sync cleanly ends Metal encoding without aborting.
-    let err_res = submit_sync(&gpu, |_batch| anyhow::bail!("intentional error"));
-    assert!(err_res.is_err());
+#[test]
+fn test_gpu_graph_and_network_input_validation_rejects_bad_inputs() {
+    let mut gpu = GpuDevice::new().unwrap();
+    let weights = CheckpointWeights::load(&default_checkpoint_path().unwrap()).unwrap();
+
+    // Out-of-bounds neighbor index (e.g. 1_000_000_000) must be rejected.
+    assert!(GpuGraph::from_raw(&gpu, &[0, 1_000_000_000, 1, 2], &[2, 1], 2, 2).is_err());
+    // Negative neighbor index must be rejected.
+    assert!(GpuGraph::from_raw(&gpu, &[-1, 2, 1, 2], &[1, 1], 2, 2).is_err());
+    // Degree 0 or > max_deg must be rejected.
+    assert!(GpuGraph::from_raw(&gpu, &[2, 2, 1, 2], &[0, 1], 2, 2).is_err());
+    assert!(GpuGraph::from_raw(&gpu, &[0, 1, 1, 0], &[3, 1], 2, 2).is_err());
+    // Invalid padding slot (not equal to n_vertices sentinel) must be rejected.
+    assert!(GpuGraph::from_raw(&gpu, &[0, 0, 1, 2], &[1, 1], 2, 2).is_err());
+    // Valid graph succeeds.
+    let graph = GpuGraph::from_raw(&gpu, &[0, 2, 1, 2], &[1, 1], 2, 2).unwrap();
+
+    // Undersized output buffers must be rejected by Fp32Network & GarmentNetwork.
+    let mut net32 = Fp32Network::new(&mut gpu, &weights, 2).unwrap();
+    let mut net16 = GarmentNetwork::new(&mut gpu, &weights, 2).unwrap();
+    let hist = GpuHistory::initial(&gpu, 2).unwrap();
+    let grad = gpu.alloc_zeroed::<f32>(6).unwrap();
+    let pinned = gpu.alloc_zeroed::<u8>(2).unwrap();
+    let mut bad_u = gpu.alloc_zeroed::<f32>(3).unwrap(); // too small (needs 6)
+    let mut good_u = gpu.alloc_zeroed::<f32>(6).unwrap();
+    let mut raw = gpu.alloc_zeroed::<f32>(6).unwrap();
+    let mut ls = gpu.alloc_zeroed::<f32>(3).unwrap();
+    let mut bad_ls = gpu.alloc_zeroed::<f32>(2).unwrap(); // too small (needs 3)
+
+    assert!(net32
+        .forward_sync(
+            &gpu, &grad, &hist.prev_grad, &hist.prev_update, &hist.log_scale,
+            &pinned, &graph, &mut bad_u, &mut raw, &mut ls,
+        )
+        .is_err());
+    assert!(net16
+        .forward_sync(
+            &gpu, &grad, &hist.prev_grad, &hist.prev_update, &hist.log_scale,
+            &pinned, &graph, &mut good_u, &mut raw, &mut bad_ls,
+        )
+        .is_err());
 }
 
 #[test]
@@ -538,21 +535,21 @@ fn test_garment_network_partial_tiles_finite_and_consistent() {
         let pg_b = gpu.buffer_from_slice(&prev_grad).unwrap();
         let pu_b = gpu.buffer_from_slice(&prev_upd).unwrap();
 
-        let net_f16 = GarmentNetwork::new(&mut gpu, &weights, count).unwrap();
-        let net_f32 = Fp32Network::new(&mut gpu, &weights, count).unwrap();
+        let mut net_f16 = GarmentNetwork::new(&mut gpu, &weights, count).unwrap();
+        let mut net_f32 = Fp32Network::new(&mut gpu, &weights, count).unwrap();
 
-        let u16 = gpu.alloc_zeroed::<f32>(count * 3).unwrap();
-        let r16 = gpu.alloc_zeroed::<f32>(count * 3).unwrap();
-        let ls16 = gpu.alloc_zeroed::<f32>(3).unwrap();
+        let mut u16 = gpu.alloc_zeroed::<f32>(count * 3).unwrap();
+        let mut r16 = gpu.alloc_zeroed::<f32>(count * 3).unwrap();
+        let mut ls16 = gpu.alloc_zeroed::<f32>(3).unwrap();
         net_f16
-            .forward_sync(&gpu, &grad_b, &pg_b, &pu_b, &hist.log_scale, &pinned, &graph, &u16, &r16, &ls16)
+            .forward_sync(&gpu, &grad_b, &pg_b, &pu_b, &hist.log_scale, &pinned, &graph, &mut u16, &mut r16, &mut ls16)
             .unwrap();
 
-        let u32_b = gpu.alloc_zeroed::<f32>(count * 3).unwrap();
-        let r32_b = gpu.alloc_zeroed::<f32>(count * 3).unwrap();
-        let ls32_b = gpu.alloc_zeroed::<f32>(3).unwrap();
+        let mut u32_b = gpu.alloc_zeroed::<f32>(count * 3).unwrap();
+        let mut r32_b = gpu.alloc_zeroed::<f32>(count * 3).unwrap();
+        let mut ls32_b = gpu.alloc_zeroed::<f32>(3).unwrap();
         net_f32
-            .forward_sync(&gpu, &grad_b, &pg_b, &pu_b, &hist.log_scale, &pinned, &graph, &u32_b, &r32_b, &ls32_b)
+            .forward_sync(&gpu, &grad_b, &pg_b, &pu_b, &hist.log_scale, &pinned, &graph, &mut u32_b, &mut r32_b, &mut ls32_b)
             .unwrap();
 
         assert!(u16.as_slice().iter().all(|v| v.is_finite()));
@@ -647,27 +644,24 @@ fn test_device_forces_18_overlapping_contacts_finite_and_ordered() {
     let vtb_b = gpu.buffer_from_slice(&vt_b).unwrap();
     let eea_b = gpu.buffer_from_slice(&[e0]).unwrap();
     let eeb_b = gpu.buffer_from_slice(&[e1]).unwrap();
-    let grad_out = gpu.alloc_zeroed::<f32>(n_verts * 3).unwrap();
+    let mut grad_out = gpu.alloc_zeroed::<f32>(n_verts * 3).unwrap();
 
-    submit_sync(&gpu, |batch| {
-        df.encode_evaluate(
-            batch,
-            &xb,
-            &ib,
-            &pb,
-            &ptb,
-            &mob,
-            &nrb,
-            &vta_b,
-            &vtb_b,
-            vt_a.len(),
-            &eea_b,
-            &eeb_b,
-            1,
-            &grad_out,
-        );
-        Ok(())
-    })
+    df.evaluate_sync(
+        &gpu,
+        &xb,
+        &ib,
+        &pb,
+        &ptb,
+        &mob,
+        &nrb,
+        &vta_b,
+        &vtb_b,
+        vt_a.len(),
+        &eea_b,
+        &eeb_b,
+        1,
+        &mut grad_out,
+    )
     .unwrap();
 
     let g = grad_out.as_slice();
@@ -728,4 +722,17 @@ fn test_two_layers_30_step_end_to_end_smoke_and_mp4() {
     render_two_layers(&scene, &rollout_dir, &mp4_path).unwrap();
     let meta = std::fs::metadata(&mp4_path).unwrap();
     assert!(meta.len() > 10_000, "rendered two-layers MP4 too small: {} bytes", meta.len());
+
+    // Overwrite mode must replace stale result.json & progress.json cleanly with new 1-step rollout.
+    let stale_marker = r#"{"stale":true,"steps":9999}"#;
+    std::fs::write(rollout_dir.join("result.json"), stale_marker).unwrap();
+    std::fs::write(rollout_dir.join("progress.json"), stale_marker).unwrap();
+    let report_ov =
+        run_two_layers(&mut gpu, &scene, &weights, Some(&rollout_dir), 5, Some(1), false, true)
+            .unwrap();
+    assert_eq!(report_ov.steps, 1);
+    let new_res = std::fs::read_to_string(rollout_dir.join("result.json")).unwrap();
+    let new_prog = std::fs::read_to_string(rollout_dir.join("progress.json")).unwrap();
+    assert!(!new_res.contains("9999") && new_res.contains("\"steps\": 1"));
+    assert!(!new_prog.contains("9999") && new_prog.contains("\"total_steps\":1"));
 }

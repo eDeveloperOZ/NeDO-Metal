@@ -141,18 +141,23 @@ impl MetalPairs {
         })
     }
 
-    pub fn encode_build_and_query(&self, batch: &mut CommandBatch, x: &Buffer<f32>, radius: f32) {
+    pub(crate) fn encode_build_and_query(
+        &mut self,
+        batch: &mut CommandBatch,
+        x: &Buffer<f32>,
+        radius: f32,
+    ) {
         let lp = BvhLeafParams {
             n_prims: self.n_prims as u32,
             leaves: self.leaves as u32,
             k_arity: self.k_arity as u32,
         };
         batch.set_pipeline(&self.p_leaf);
-        batch.set_buffer(0, x);
-        batch.set_buffer(1, &self.ids);
-        batch.set_buffer(2, &self.order);
-        batch.set_buffer(3, &self.lo);
-        batch.set_buffer(4, &self.hi);
+        batch.set_buffer_read(0, x);
+        batch.set_buffer_read(1, &self.ids);
+        batch.set_buffer_read(2, &self.order);
+        batch.set_buffer_write(3, &mut self.lo);
+        batch.set_buffer_write(4, &mut self.hi);
         batch.set_bytes(5, &lp);
         batch.dispatch_1d(self.leaves, 128);
 
@@ -160,8 +165,8 @@ impl MetalPairs {
         while level >= 1 {
             let ls = level as u32;
             batch.set_pipeline(&self.p_reduce);
-            batch.set_buffer(0, &self.lo);
-            batch.set_buffer(1, &self.hi);
+            batch.set_buffer_write(0, &mut self.lo);
+            batch.set_buffer_write(1, &mut self.hi);
             batch.set_bytes(2, &ls);
             batch.dispatch_1d(level, 128);
             level >>= 1;
@@ -170,7 +175,7 @@ impl MetalPairs {
         self.encode_query_only(batch, x, radius);
     }
 
-    fn encode_query_only(&self, batch: &mut CommandBatch, x: &Buffer<f32>, radius: f32) {
+    fn encode_query_only(&mut self, batch: &mut CommandBatch, x: &Buffer<f32>, radius: f32) {
         let qp = PairQueryParams {
             n_queries: self.n_queries as u32,
             n_prims: self.n_prims as u32,
@@ -181,26 +186,26 @@ impl MetalPairs {
             radius,
         };
         batch.set_pipeline(&self.p_query);
-        batch.set_buffer(0, x);
-        batch.set_buffer(1, &self.ids);
-        batch.set_buffer(2, &self.order);
-        batch.set_buffer(3, &self.queries);
-        batch.set_buffer(4, &self.lo);
-        batch.set_buffer(5, &self.hi);
-        batch.set_buffer(6, &self.counts);
-        batch.set_buffer(7, &self.hits);
+        batch.set_buffer_read(0, x);
+        batch.set_buffer_read(1, &self.ids);
+        batch.set_buffer_read(2, &self.order);
+        batch.set_buffer_read(3, &self.queries);
+        batch.set_buffer_read(4, &self.lo);
+        batch.set_buffer_read(5, &self.hi);
+        batch.set_buffer_write(6, &mut self.counts);
+        batch.set_buffer_write(7, &mut self.hits);
         batch.set_bytes(8, &qp);
         batch.dispatch_1d(self.n_queries, 64);
     }
 
-    fn encode_pack(&self, batch: &mut CommandBatch) {
+    fn encode_pack(&mut self, batch: &mut CommandBatch) {
         let nq = self.n_queries as u32;
         batch.set_pipeline(&self.p_pack);
-        batch.set_buffer(0, &self.counts);
-        batch.set_buffer(1, &self.offset);
-        batch.set_buffer(2, &self.hits);
-        batch.set_buffer(3, &self.left);
-        batch.set_buffer(4, &self.right);
+        batch.set_buffer_read(0, &self.counts);
+        batch.set_buffer_read(1, &self.offset);
+        batch.set_buffer_read(2, &self.hits);
+        batch.set_buffer_write(3, &mut self.left);
+        batch.set_buffer_write(4, &mut self.right);
         batch.set_bytes(5, &nq);
         batch.dispatch_1d(self.n_queries, 128);
     }
@@ -441,8 +446,8 @@ impl DeviceForces {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn encode_evaluate(
-        &self,
+    pub(crate) fn encode_evaluate(
+        &mut self,
         batch: &mut CommandBatch,
         x: &Buffer<f32>,
         inertial: &Buffer<f32>,
@@ -456,18 +461,18 @@ impl DeviceForces {
         ee_a: &Buffer<i32>,
         ee_b: &Buffer<i32>,
         n_ee: usize,
-        grad_out: &Buffer<f32>,
+        grad_out: &mut Buffer<f32>,
     ) {
         let nv = self.n_vertices as u32;
         batch.set_pipeline(&self.p_vertex);
-        batch.set_buffer(0, x);
-        batch.set_buffer(1, inertial);
-        batch.set_buffer(2, prev);
-        batch.set_buffer(3, points);
-        batch.set_buffer(4, motion);
-        batch.set_buffer(5, normals);
-        batch.set_buffer(6, &self.mass);
-        batch.set_buffer(7, &self.base_grad);
+        batch.set_buffer_read(0, x);
+        batch.set_buffer_read(1, inertial);
+        batch.set_buffer_read(2, prev);
+        batch.set_buffer_read(3, points);
+        batch.set_buffer_read(4, motion);
+        batch.set_buffer_read(5, normals);
+        batch.set_buffer_read(6, &self.mass);
+        batch.set_buffer_write(7, &mut self.base_grad);
         batch.set_bytes(8, &nv);
         batch.dispatch_1d(self.n_vertices, 128);
 
@@ -479,11 +484,11 @@ impl DeviceForces {
         }
 
         self.elastic
-            .encode_add(batch, x, &self.base_grad, &self.elastic_grad, 0);
+            .encode_add(batch, x, &self.base_grad, &mut self.elastic_grad, 0);
 
         // Zero head linked-list pointers on GPU.
         batch.set_pipeline(&self.p_zero_i32);
-        batch.set_buffer(0, &self.head);
+        batch.set_buffer_write(0, &mut self.head);
         batch.set_bytes(1, &nv);
         batch.dispatch_1d(self.n_vertices, 128);
 
@@ -492,29 +497,83 @@ impl DeviceForces {
             n_ee: n_ee as u32,
         };
         batch.set_pipeline(&self.p_pairs);
-        batch.set_buffer(0, x);
-        batch.set_buffer(1, prev);
-        batch.set_buffer(2, &self.elastic.faces);
-        batch.set_buffer(3, &self.edges);
-        batch.set_buffer(4, vt_a);
-        batch.set_buffer(5, vt_b);
-        batch.set_buffer(6, ee_a);
-        batch.set_buffer(7, ee_b);
-        batch.set_buffer(8, &self.head);
-        batch.set_buffer(9, &self.links);
-        batch.set_buffer(10, &self.term);
+        batch.set_buffer_read(0, x);
+        batch.set_buffer_read(1, prev);
+        batch.set_buffer_read(2, &self.elastic.faces);
+        batch.set_buffer_read(3, &self.edges);
+        batch.set_buffer_read(4, vt_a);
+        batch.set_buffer_read(5, vt_b);
+        batch.set_buffer_read(6, ee_a);
+        batch.set_buffer_read(7, ee_b);
+        batch.set_buffer_write(8, &mut self.head);
+        batch.set_buffer_write(9, &mut self.links);
+        batch.set_buffer_write(10, &mut self.term);
         batch.set_bytes(11, &cp);
         batch.dispatch_1d(rows, 128);
 
         batch.set_pipeline(&self.p_accum);
-        batch.set_buffer(0, &self.elastic_grad);
-        batch.set_buffer(1, &self.head);
-        batch.set_buffer(2, &self.links);
-        batch.set_buffer(3, &self.term);
-        batch.set_buffer(4, grad_out);
+        batch.set_buffer_read(0, &self.elastic_grad);
+        batch.set_buffer_read(1, &self.head);
+        batch.set_buffer_read(2, &self.links);
+        batch.set_buffer_read(3, &self.term);
+        batch.set_buffer_write(4, grad_out);
         batch.set_bytes(5, &nv);
         batch.dispatch_1d(self.n_vertices, 128);
     }
+
+    /// Safe public synchronous evaluation of all force gradients (validates buffer lengths).
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_sync(
+        &mut self,
+        gpu: &GpuDevice,
+        x: &Buffer<f32>,
+        inertial: &Buffer<f32>,
+        prev: &Buffer<f32>,
+        points: &Buffer<f32>,
+        motion: &Buffer<f32>,
+        normals: &Buffer<f32>,
+        vt_a: &Buffer<i32>,
+        vt_b: &Buffer<i32>,
+        n_vt: usize,
+        ee_a: &Buffer<i32>,
+        ee_b: &Buffer<i32>,
+        n_ee: usize,
+        grad_out: &mut Buffer<f32>,
+    ) -> Result<()> {
+        let n3 = self.n_vertices * 3;
+        ensure!(x.len() == n3 && inertial.len() == n3 && prev.len() == n3, "cloth state len != {n3}");
+        ensure!(points.len() == n3 && motion.len() == n3 && normals.len() == n3, "body plane len != {n3}");
+        ensure!(grad_out.len() == n3, "grad_out len {} != {n3}", grad_out.len());
+        ensure!(n_vt <= vt_a.len() && n_vt <= vt_b.len(), "n_vt {n_vt} exceeds VT pair buffers");
+        ensure!(n_ee <= ee_a.len() && n_ee <= ee_b.len(), "n_ee {n_ee} exceeds EE pair buffers");
+        self.ensure_pair_capacity(gpu, n_vt + n_ee)?;
+        submit_sync(gpu, |batch| {
+            self.encode_evaluate(
+                batch, x, inertial, prev, points, motion, normals, vt_a, vt_b, n_vt, ee_a, ee_b,
+                n_ee, grad_out,
+            );
+            Ok(())
+        })
+    }
+}
+
+/// Evaluate the contact AABB overlap guard kernel on a slice of world-space X translations.
+pub fn eval_contact_boxes_overlap_gpu(gpu: &mut GpuDevice, translations: &[f32]) -> Result<Vec<u8>> {
+    ensure!(translations.len() <= i32::MAX as usize, "translations len exceeds 32-bit limit");
+    gpu.compile_library("gpu_forces", GPU_FORCES_SHADER)?;
+    let p_guard = gpu.pipeline("gpu_forces", "test_contact_boxes_overlap")?;
+    let trans = gpu.buffer_from_slice(translations)?;
+    let mut keep = gpu.alloc_zeroed::<u8>(translations.len())?;
+    let count = translations.len() as u32;
+    submit_sync(gpu, |batch| {
+        batch.set_pipeline(&p_guard);
+        batch.set_buffer_read(0, &trans);
+        batch.set_buffer_write(1, &mut keep);
+        batch.set_bytes(2, &count);
+        batch.dispatch_1d(translations.len(), 64);
+        Ok(())
+    })?;
+    Ok(keep.read_vec())
 }
 
 #[repr(C)]
@@ -599,29 +658,41 @@ impl ResidentDat {
         })
     }
 
-    pub fn encode_add(&self, batch: &mut CommandBatch, a: &Buffer<f32>, b: &Buffer<f32>, out: &Buffer<f32>) {
+    pub(crate) fn encode_add(
+        &self,
+        batch: &mut CommandBatch,
+        a: &Buffer<f32>,
+        b: &Buffer<f32>,
+        out: &mut Buffer<f32>,
+    ) {
         let count = (self.n_vertices * 3) as u32;
         batch.set_pipeline(&self.p_add);
-        batch.set_buffer(0, a);
-        batch.set_buffer(1, b);
-        batch.set_buffer(2, out);
+        batch.set_buffer_read(0, a);
+        batch.set_buffer_read(1, b);
+        batch.set_buffer_write(2, out);
         batch.set_bytes(3, &count);
         batch.dispatch_1d(self.n_vertices * 3, 128);
     }
 
-    pub fn encode_sub(&self, batch: &mut CommandBatch, a: &Buffer<f32>, b: &Buffer<f32>, out: &Buffer<f32>) {
+    pub(crate) fn encode_sub(
+        &self,
+        batch: &mut CommandBatch,
+        a: &Buffer<f32>,
+        b: &Buffer<f32>,
+        out: &mut Buffer<f32>,
+    ) {
         let count = (self.n_vertices * 3) as u32;
         batch.set_pipeline(&self.p_sub);
-        batch.set_buffer(0, a);
-        batch.set_buffer(1, b);
-        batch.set_buffer(2, out);
+        batch.set_buffer_read(0, a);
+        batch.set_buffer_read(1, b);
+        batch.set_buffer_write(2, out);
         batch.set_bytes(3, &count);
         batch.dispatch_1d(self.n_vertices * 3, 128);
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn encode_project(
-        &self,
+    pub(crate) fn encode_project(
+        &mut self,
         batch: &mut CommandBatch,
         current: &Buffer<f32>,
         proposed: &Buffer<f32>,
@@ -634,7 +705,7 @@ impl ResidentDat {
         ee_a: &Buffer<i32>,
         ee_b: &Buffer<i32>,
         n_ee: usize,
-        positions_out: &Buffer<f32>,
+        positions_out: &mut Buffer<f32>,
         radius: f32,
         gamma: f32,
     ) {
@@ -643,8 +714,8 @@ impl ResidentDat {
             init_val: 0x3F80_0000u32, // 1.0f32
         };
         batch.set_pipeline(&self.p_init);
-        batch.set_buffer(0, &self.minimum_bits);
-        batch.set_buffer(1, &self.refresh_flag);
+        batch.set_buffer_write(0, &mut self.minimum_bits);
+        batch.set_buffer_write(1, &mut self.refresh_flag);
         batch.set_bytes(2, &ip);
         batch.dispatch_1d(self.n_vertices, 128);
 
@@ -657,11 +728,11 @@ impl ResidentDat {
             };
             let box_count = self.n_vertices + self.n_faces + self.n_edges;
             batch.set_pipeline(&self.p_boxes);
-            batch.set_buffer(0, current);
-            batch.set_buffer(1, proposed);
-            batch.set_buffer(2, faces);
-            batch.set_buffer(3, edges);
-            batch.set_buffer(4, &self.boxes);
+            batch.set_buffer_read(0, current);
+            batch.set_buffer_read(1, proposed);
+            batch.set_buffer_read(2, faces);
+            batch.set_buffer_read(3, edges);
+            batch.set_buffer_write(4, &mut self.boxes);
             batch.set_bytes(5, &bp);
             batch.dispatch_1d(box_count, 128);
 
@@ -673,16 +744,16 @@ impl ResidentDat {
                 gamma,
             };
             batch.set_pipeline(&self.p_clip);
-            batch.set_buffer(0, current);
-            batch.set_buffer(1, proposed);
-            batch.set_buffer(2, faces);
-            batch.set_buffer(3, edges);
-            batch.set_buffer(4, &self.boxes);
-            batch.set_buffer(5, vt_a);
-            batch.set_buffer(6, vt_b);
-            batch.set_buffer(7, ee_a);
-            batch.set_buffer(8, ee_b);
-            batch.set_buffer(9, &self.minimum_bits);
+            batch.set_buffer_read(0, current);
+            batch.set_buffer_read(1, proposed);
+            batch.set_buffer_read(2, faces);
+            batch.set_buffer_read(3, edges);
+            batch.set_buffer_read(4, &self.boxes);
+            batch.set_buffer_read(5, vt_a);
+            batch.set_buffer_read(6, vt_b);
+            batch.set_buffer_read(7, ee_a);
+            batch.set_buffer_read(8, ee_b);
+            batch.set_buffer_write(9, &mut self.minimum_bits);
             batch.set_bytes(10, &cp);
             batch.dispatch_1d(pair_count, 128);
         }
@@ -693,14 +764,52 @@ impl ResidentDat {
             refresh_radius: radius * (1.0 - 1.0e-6),
         };
         batch.set_pipeline(&self.p_apply);
-        batch.set_buffer(0, current);
-        batch.set_buffer(1, proposed);
-        batch.set_buffer(2, reference);
-        batch.set_buffer(3, &self.minimum_bits);
-        batch.set_buffer(4, positions_out);
-        batch.set_buffer(5, &self.refresh_flag);
+        batch.set_buffer_read(0, current);
+        batch.set_buffer_read(1, proposed);
+        batch.set_buffer_read(2, reference);
+        batch.set_buffer_read(3, &self.minimum_bits);
+        batch.set_buffer_write(4, positions_out);
+        batch.set_buffer_write(5, &mut self.refresh_flag);
         batch.set_bytes(6, &ap);
         batch.dispatch_1d(self.n_vertices, 128);
+    }
+
+    /// Safe public synchronous DAT projection (validates all buffer lengths).
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_sync(
+        &mut self,
+        gpu: &GpuDevice,
+        current: &Buffer<f32>,
+        proposed: &Buffer<f32>,
+        reference: &Buffer<f32>,
+        faces: &Buffer<i32>,
+        edges: &Buffer<i32>,
+        vt_a: &Buffer<i32>,
+        vt_b: &Buffer<i32>,
+        n_vt: usize,
+        ee_a: &Buffer<i32>,
+        ee_b: &Buffer<i32>,
+        n_ee: usize,
+        positions_out: &mut Buffer<f32>,
+        radius: f32,
+        gamma: f32,
+    ) -> Result<()> {
+        let n3 = self.n_vertices * 3;
+        ensure!(
+            current.len() == n3 && proposed.len() == n3 && reference.len() == n3 && positions_out.len() == n3,
+            "DAT position buffer length != {n3}"
+        );
+        ensure!(faces.len() == self.n_faces * 3, "DAT faces len != {}", self.n_faces * 3);
+        ensure!(edges.len() == self.n_edges * 2, "DAT edges len != {}", self.n_edges * 2);
+        ensure!(n_vt <= vt_a.len() && n_vt <= vt_b.len(), "n_vt {n_vt} exceeds VT buffers");
+        ensure!(n_ee <= ee_a.len() && n_ee <= ee_b.len(), "n_ee {n_ee} exceeds EE buffers");
+        submit_sync(gpu, |batch| {
+            self.encode_project(
+                batch, current, proposed, reference, faces, edges, vt_a, vt_b, n_vt, ee_a, ee_b,
+                n_ee, positions_out, radius, gamma,
+            );
+            Ok(())
+        })
     }
 
     pub fn fractions_f32(&self) -> Vec<f32> {
@@ -866,7 +975,7 @@ impl TwoLayersSolver {
                 &self.ee.left,
                 &self.ee.right,
                 self.ee.n_pairs,
-                &self.candidate,
+                &mut self.candidate,
                 dat_radius,
                 GAMMA,
             );
@@ -893,7 +1002,7 @@ impl TwoLayersSolver {
                     &self.ee.left,
                     &self.ee.right,
                     self.ee.n_pairs,
-                    &self.grad,
+                    &mut self.grad,
                 );
                 self.network.encode_forward(
                     batch,
@@ -903,12 +1012,12 @@ impl TwoLayersSolver {
                     &self.hist.log_scale,
                     &self.pinned,
                     &self.graph,
-                    &self.update,
-                    &self.next_prev_grad,
-                    &self.next_log_scale,
+                    &mut self.update,
+                    &mut self.next_prev_grad,
+                    &mut self.next_log_scale,
                 );
                 self.dat
-                    .encode_add(batch, &self.candidate, &self.update, &self.proposed);
+                    .encode_add(batch, &self.candidate, &self.update, &mut self.proposed);
                 self.dat.encode_project(
                     batch,
                     &self.candidate,
@@ -922,7 +1031,7 @@ impl TwoLayersSolver {
                     &self.ee.left,
                     &self.ee.right,
                     self.ee.n_pairs,
-                    &self.accepted,
+                    &mut self.accepted,
                     dat_radius,
                     GAMMA,
                 );
@@ -930,7 +1039,7 @@ impl TwoLayersSolver {
                     batch,
                     &self.accepted,
                     &self.candidate,
-                    &self.next_prev_update,
+                    &mut self.next_prev_update,
                 );
                 Ok(())
             })?;
@@ -1006,24 +1115,18 @@ pub fn run_two_layers(
         bail!("Use 1 <= steps <= {total} and iterations in {{5, 20}}");
     }
 
-    if let Some(dir) = output_dir {
-        if dir.exists() {
-            if !overwrite {
-                bail!(
-                    "Rollout directory '{}' already exists (pass --overwrite to reuse)",
-                    dir.display()
-                );
-            }
-        } else {
-            if let Some(parent) = dir.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::create_dir(dir)?;
-        }
+    if let Some(dir) = output_dir
+        && dir.exists()
+        && !overwrite
+    {
+        bail!(
+            "Rollout directory '{}' already exists (pass --overwrite to reuse)",
+            dir.display()
+        );
     }
 
+    // Initialize GPU solver BEFORE creating/truncating output files so setup failures leave
+    // the filesystem untouched and never pair zeroed frames with stale metadata.
     let mut solver = TwoLayersSolver::new(gpu, scene, weights)?;
     let mut x = scene.positions.clone();
     let mut v = scene.velocities.clone();
@@ -1036,6 +1139,22 @@ pub fn run_two_layers(
     }
 
     let mut writer = if let Some(dir) = output_dir {
+        if dir.exists() {
+            // Remove stale rollout metadata before truncating/preallocating positions.npy.
+            for stale in ["result.json", "result.tmp", "progress.json", "progress.tmp"] {
+                let p = dir.join(stale);
+                if p.exists() {
+                    std::fs::remove_file(&p)?;
+                }
+            }
+        } else {
+            if let Some(parent) = dir.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::create_dir(dir)?;
+        }
         write_npy(&dir.join("steps.npy"), "<i8", &[saved_steps.len()], &saved_steps)?;
         let mut w = StreamingNpyWriter::create(
             &dir.join("positions.npy"),
@@ -1176,7 +1295,7 @@ pub fn capture_first_step_network_inputs(
             &solver.ee.left,
             &solver.ee.right,
             solver.ee.n_pairs,
-            &solver.candidate,
+            &mut solver.candidate,
             dat_radius,
             GAMMA,
         );
@@ -1204,7 +1323,7 @@ pub fn capture_first_step_network_inputs(
                 &solver.ee.left,
                 &solver.ee.right,
                 solver.ee.n_pairs,
-                &solver.grad,
+                &mut solver.grad,
             );
             Ok(())
         })?;
@@ -1225,13 +1344,13 @@ pub fn capture_first_step_network_inputs(
                 &solver.hist.log_scale,
                 &solver.pinned,
                 &solver.graph,
-                &solver.update,
-                &solver.next_prev_grad,
-                &solver.next_log_scale,
+                &mut solver.update,
+                &mut solver.next_prev_grad,
+                &mut solver.next_log_scale,
             );
             solver
                 .dat
-                .encode_add(batch, &solver.candidate, &solver.update, &solver.proposed);
+                .encode_add(batch, &solver.candidate, &solver.update, &mut solver.proposed);
             solver.dat.encode_project(
                 batch,
                 &solver.candidate,
@@ -1245,7 +1364,7 @@ pub fn capture_first_step_network_inputs(
                 &solver.ee.left,
                 &solver.ee.right,
                 solver.ee.n_pairs,
-                &solver.accepted,
+                &mut solver.accepted,
                 dat_radius,
                 GAMMA,
             );
@@ -1253,7 +1372,7 @@ pub fn capture_first_step_network_inputs(
                 batch,
                 &solver.accepted,
                 &solver.candidate,
-                &solver.next_prev_update,
+                &mut solver.next_prev_update,
             );
             Ok(())
         })?;
