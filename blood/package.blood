@@ -1,0 +1,15 @@
+Package {
+    name: "nedo_metal"
+    version: "0.1.0"
+    entry: "nedo_metal.main"
+    ffi: Ffi {
+        symbols: [
+            "nedo_metal_*",
+        ]
+        macos: Link {
+            c_sources: ["ffi/metal_bridge.m"]
+            c_flags: ["-fobjc-arc", "-O2", "-Wall", "-Wextra"]
+            frameworks: ["Foundation", "Metal"]
+        }
+    }
+}

@@ -1,0 +1,159 @@
+namespace nedo_metal.tests.body_bvh
+
+@target(os: "macos")
+test "body_bvh_simd_refit_metal_query_and_f64_ambiguous_fallback" {
+    provide { std.sys.Host, nedo_metal.gpu_ffi.MetalBridge, nedo_metal.gpu.MetalGpu } {
+        // Exact primary parity ray used in `body_query.metal` (`kBodyRay`).
+        let rx = f32.from_bits(0x3f83cd3eu32) // 0x1.079a7cp0f
+        let ry = f32.from_bits(0x3f8b1186u32) // 0x1.16230cp0f
+        let rz = f32.from_bits(0x3f8470e2u32) // 0x1.08e1c4p0f
+
+        // Two closed tetrahedra matching `tests/test_body_query.py`.
+        let body = [
+            0.0f32, 0.0f32, 0.0f32,
+            1.0f32, 0.0f32, 0.0f32,
+            0.0f32, 1.0f32, 0.0f32,
+            0.0f32, 0.0f32, 1.0f32,
+            2.0f32, 2.0f32, 2.0f32,
+            3.0f32, 2.0f32, 2.0f32,
+            2.0f32, 3.0f32, 2.0f32,
+            2.0f32, 2.0f32, 3.0f32,
+        ].to_vec()
+        let faces = [
+            0i32, 2i32, 1i32,
+            0i32, 1i32, 3i32,
+            0i32, 3i32, 2i32,
+            1i32, 2i32, 3i32,
+            4i32, 6i32, 5i32,
+            4i32, 5i32, 7i32,
+            4i32, 7i32, 6i32,
+            5i32, 6i32, 7i32,
+        ].to_vec()
+        let points = [
+            0.2f32, 0.3f32, -0.04f32,        // 0: outside tetra 0
+            0.2f32, 0.3f32, 0.04f32,         // 1: inside tetra 0
+            0.5f32, -0.1f32, -0.1f32,        // 2: outside near edge
+            0.2f32, 0.2f32, 0.2f32,          // 3: inside tetra 0
+            0.0f32, 0.0f32, 0.0f32,          // 4: exact vertex -> ambiguous ray
+            2.1f32, 2.2f32, 2.05f32,         // 5: inside tetra 1
+            4.0f32, 4.0f32, 4.0f32,          // 6: far outside
+            -0.5f32 * rx, -0.5f32 * ry, -0.5f32 * rz, // 7: outside, primary ray hits vertex (0,0,0) -> ambiguous!
+        ].to_vec()
+
+        let bvh = nedo_metal.body_bvh.BodyBvh.build(body.view_of(), faces.view_of(), 8u64)
+        let body_src = nedo_metal.shaders.load_shader_source("body_query.metal")?
+        let bq = nedo_metal.body_bvh.MetalBodyQuery.create(
+            body_src.view_of(),
+            bvh,
+            8u64,
+            faces.view_of(),
+            points.view_of(),
+            8u64,
+        )?
+        defer nedo_metal.body_bvh.MetalBodyQuery.destroy(move bq)
+
+        let b_pts = nedo_metal.gpu.create_buffer_f32(points.view_of())?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move b_pts)
+        let hint = Vec.filled<i32>(8u64, -1i32)
+
+        let offsets = [0.0f32, 0.003f32, -0.002f32]
+        for off in offsets {
+            let moved = body.clone()
+            let v: u64 = 1u64
+            while v < 8u64 {
+                moved[3u64 * v] += off
+                v += 2u64
+            }
+            bvh.refit_simd(moved.view_of(), faces.view_of())
+            let metal_res = bq.run(b_pts, bvh, moved.view_of(), hint.view_of())?
+            // Exterior point 0 has sign +1, interior point 1 has sign -1
+            assert metal_res[0u64] >= 0.0f32
+            assert metal_res[3u64] == 1.0f32
+            assert metal_res[4u64] >= 0.0f32
+            assert metal_res[7u64] == -1.0f32
+            // Point 4 at (0,0,0) and point 7 aiming straight at vertex (0,0,0) trigger Metal ambiguity
+            assert metal_res[16u64] < 0.0f32
+            assert metal_res[28u64] < 0.0f32
+
+            // Verify f64 CPU fallback resolves ambiguous exterior point 7 to exact sign +1.0
+            let hit7 = bvh.query_cpu_f64(
+                nedo_metal.math_util.Vec3 { x: -0.5f32 * rx, y: -0.5f32 * ry, z: -0.5f32 * rz },
+                moved.view_of(),
+                faces.view_of(),
+                -1i32,
+            )
+            assert hit7.face >= 0i32
+            assert hit7.sign == 1.0f32
+
+            let planes = nedo_metal.body_bvh.assemble_body_planes(
+                bvh,
+                points.view_of(),
+                8u64,
+                body.view_of(),
+                moved.view_of(),
+                faces.view_of(),
+                metal_res.view_of(),
+                mut hint,
+            )
+            assert planes.fallback_count >= 2u64
+            for i in 0u64..8u64 {
+                assert hint[i] >= 0i32
+                let nx = planes.normals[3u64 * i]
+                let ny = planes.normals[3u64 * i + 1u64]
+                let nz = planes.normals[3u64 * i + 2u64]
+                let nlen = (nx * nx + ny * ny + nz * nz).sqrt()
+                assert (nlen - 1.0f32).abs() < 1.0e-5f32
+            }
+            body = moved
+        }
+
+        // Closed cube [-1, 1]^3: interior point (1,1,1) - 0.5*kBodyRay hits corner (1,1,1),
+        // exterior point (-1,-1,-1) - 0.5*kBodyRay hits corner (-1,-1,-1). Both trigger
+        // Metal ambiguity and f64 CPU fallback resolves exact signs (-1.0 inside, +1.0 outside)!
+        let cube_verts = [
+            -1.0f32, -1.0f32, -1.0f32, // 0
+             1.0f32, -1.0f32, -1.0f32, // 1
+             1.0f32,  1.0f32, -1.0f32, // 2
+            -1.0f32,  1.0f32, -1.0f32, // 3
+            -1.0f32, -1.0f32,  1.0f32, // 4
+             1.0f32, -1.0f32,  1.0f32, // 5
+             1.0f32,  1.0f32,  1.0f32, // 6
+            -1.0f32,  1.0f32,  1.0f32, // 7
+        ]
+        let cube_faces = [
+            0i32, 2i32, 1i32, 0i32, 3i32, 2i32, // -z
+            4i32, 5i32, 6i32, 4i32, 6i32, 7i32, // +z
+            0i32, 1i32, 5i32, 0i32, 5i32, 4i32, // -y
+            3i32, 7i32, 6i32, 3i32, 6i32, 2i32, // +y
+            0i32, 4i32, 7i32, 0i32, 7i32, 3i32, // -x
+            1i32, 2i32, 6i32, 1i32, 6i32, 5i32, // +x
+        ]
+        let cube_bvh = nedo_metal.body_bvh.BodyBvh.build(cube_verts, cube_faces, 12u64)
+        let pin_x = 1.0f32 - 0.5f32 * rx
+        let pin_y = 1.0f32 - 0.5f32 * ry
+        let pin_z = 1.0f32 - 0.5f32 * rz
+        let pout_x = -1.0f32 - 0.5f32 * rx
+        let pout_y = -1.0f32 - 0.5f32 * ry
+        let pout_z = -1.0f32 - 0.5f32 * rz
+        let cube_pts = [pin_x, pin_y, pin_z, pout_x, pout_y, pout_z]
+        let cube_q = nedo_metal.body_bvh.MetalBodyQuery.create(
+            body_src.view_of(),
+            cube_bvh,
+            8u64,
+            cube_faces,
+            cube_pts,
+            2u64,
+        )?
+        defer nedo_metal.body_bvh.MetalBodyQuery.destroy(move cube_q)
+        let b_cube_pts = nedo_metal.gpu.create_buffer_f32(cube_pts)?
+        defer nedo_metal.gpu.Gpu.destroy_buffer(move b_cube_pts)
+        let cube_res = cube_q.run(b_cube_pts, cube_bvh, cube_verts, [-1i32, -1i32])?
+        assert cube_res[0u64] < 0.0f32
+        assert cube_res[4u64] < 0.0f32
+
+        let hit_in = cube_bvh.query_cpu_f64(nedo_metal.math_util.Vec3 { x: pin_x, y: pin_y, z: pin_z }, cube_verts, cube_faces, -1i32)
+        let hit_out = cube_bvh.query_cpu_f64(nedo_metal.math_util.Vec3 { x: pout_x, y: pout_y, z: pout_z }, cube_verts, cube_faces, -1i32)
+        assert hit_in.face >= 0i32 && hit_in.sign == -1.0f32
+        assert hit_out.face >= 0i32 && hit_out.sign == 1.0f32
+    }
+}

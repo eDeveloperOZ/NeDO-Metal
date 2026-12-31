@@ -1,0 +1,551 @@
+namespace nedo_metal.hanging_cloth
+
+// Contact-free hanging-cloth benchmark scene & analytical incremental potential.
+// Parameters are explicitly separate from the two-layers garment constants:
+// mu = 10.0, bulk = 30.0, density = 0.2, bend = 0.001, dt = 1/300, gravity = 9.81.
+
+pub const HANGING_DT: f32 = 1.0f32 / 300.0f32
+pub const HANGING_GRAVITY: f32 = 9.81f32
+pub const HANGING_MU: f32 = 10.0f32
+pub const HANGING_BULK: f32 = 30.0f32
+pub const HANGING_DENSITY: f32 = 0.2f32
+pub const HANGING_BEND_K: f32 = 0.001f32
+pub const HANGING_SLOPE: f32 = (30.0f32 * (1.0e-10f32 - 1.0f32) - 10.0f32) / 2.0e-10f32
+pub const HANGING_ITERATIONS: u64 = 30u64
+
+pub struct HangingCloth {
+    pub grid_size: u64
+    pub num_verts: u64
+    pub num_faces: u64
+    pub rest: Vec<f32>
+    pub faces: Vec<i32>
+    pub pinned: Vec<u32>
+    pub geom: nedo_metal.math_util.RestGeometry
+    pub graph: nedo_metal.math_util.GraphNeighbors
+}
+
+pub fn make_hanging_cloth(size: u64) -> HangingCloth {
+    let num_verts = size * size
+    let rest = Vec.with_capacity<f32>(num_verts * 3u64)
+    let denom = (size - 1u64).to_f32()
+    for row in 0u64..size {
+        let z = row.to_f32() / denom
+        for col in 0u64..size {
+            let x = col.to_f32() / denom - 0.5f32
+            rest.push(x)
+            rest.push(0.0f32)
+            rest.push(z)
+        }
+    }
+    let faces = Vec.with_capacity<i32>((size - 1u64) * (size - 1u64) * 6u64)
+    for row in 0u64..(size - 1u64) {
+        for col in 0u64..(size - 1u64) {
+            let a = (row * size + col).to_i32()
+            let s = size.to_i32()
+            faces.push(a)
+            faces.push(a + s)
+            faces.push(a + 1i32)
+            faces.push(a + 1i32)
+            faces.push(a + s)
+            faces.push(a + s + 1i32)
+        }
+    }
+    let num_faces = faces.len() / 3u64
+    let geom = nedo_metal.math_util.compute_rest_geometry(
+        rest.view_of(),
+        num_verts,
+        faces.view_of(),
+        num_faces,
+        HANGING_DENSITY,
+        HANGING_BEND_K,
+        true,
+    )
+    let graph = nedo_metal.math_util.build_graph_neighbors(geom.edges.view_of(), geom.num_edges, num_verts)
+    let pinned = Vec.filled<u32>(num_verts, 0u32)
+    pinned[0u64] = 1u32
+    pinned[size - 1u64] = 1u32
+
+    HangingCloth {
+        grid_size: size,
+        num_verts,
+        num_faces,
+        rest,
+        faces,
+        pinned,
+        geom,
+        graph,
+    }
+}
+
+// --- Pure CPU analytical energies & gradients (for finite-difference verification & blood bench) ---
+
+pub fn stretching_energy(x: [f32], cloth: HangingCloth) -> f32 {
+    let total: f32 = 0.0f32
+    for f in 0u64..cloth.num_faces {
+        let i0 = cloth.faces[3u64 * f].to_u64()
+        let i1 = cloth.faces[3u64 * f + 1u64].to_u64()
+        let i2 = cloth.faces[3u64 * f + 2u64].to_u64()
+        let p = nedo_metal.math_util.v3_at(x, i0)
+        let a = nedo_metal.math_util.v3_sub(nedo_metal.math_util.v3_at(x, i1), p)
+        let b = nedo_metal.math_util.v3_sub(nedo_metal.math_util.v3_at(x, i2), p)
+        let dm00 = cloth.geom.dm_inv[4u64 * f]
+        let dm01 = cloth.geom.dm_inv[4u64 * f + 1u64]
+        let dm10 = cloth.geom.dm_inv[4u64 * f + 2u64]
+        let dm11 = cloth.geom.dm_inv[4u64 * f + 3u64]
+        let f0 = nedo_metal.math_util.v3_add(nedo_metal.math_util.v3_scale(a, dm00), nedo_metal.math_util.v3_scale(b, dm10))
+        let f1 = nedo_metal.math_util.v3_add(nedo_metal.math_util.v3_scale(a, dm01), nedo_metal.math_util.v3_scale(b, dm11))
+        let n = nedo_metal.math_util.v3_cross(f0, f1)
+        let det = nedo_metal.math_util.v3_dot(n, n)
+        let ratio = std.f32.max(det, 1.0e-20f32).sqrt()
+        let inv = nedo_metal.math_util.v3_dot(f0, f0) + nedo_metal.math_util.v3_dot(f1, f1)
+        let dens = 0.5f32 * HANGING_MU * (inv - 2.0f32 * ratio) + 0.5f32 * HANGING_BULK * (ratio - 1.0f32) * (ratio - 1.0f32)
+        if det < 1.0e-20f32 {
+            dens += (det - 1.0e-20f32) * HANGING_SLOPE
+        }
+        total += cloth.geom.area[f] * dens
+    }
+    total
+}
+
+pub fn stretching_gradient(x: [f32], cloth: HangingCloth) -> Vec<f32> {
+    let grad = Vec.filled<f32>(cloth.num_verts * 3u64, 0.0f32)
+    for f in 0u64..cloth.num_faces {
+        let i0 = cloth.faces[3u64 * f].to_u64()
+        let i1 = cloth.faces[3u64 * f + 1u64].to_u64()
+        let i2 = cloth.faces[3u64 * f + 2u64].to_u64()
+        let p = nedo_metal.math_util.v3_at(x, i0)
+        let a = nedo_metal.math_util.v3_sub(nedo_metal.math_util.v3_at(x, i1), p)
+        let b = nedo_metal.math_util.v3_sub(nedo_metal.math_util.v3_at(x, i2), p)
+        let dm00 = cloth.geom.dm_inv[4u64 * f]
+        let dm01 = cloth.geom.dm_inv[4u64 * f + 1u64]
+        let dm10 = cloth.geom.dm_inv[4u64 * f + 2u64]
+        let dm11 = cloth.geom.dm_inv[4u64 * f + 3u64]
+        let f0 = nedo_metal.math_util.v3_add(nedo_metal.math_util.v3_scale(a, dm00), nedo_metal.math_util.v3_scale(b, dm10))
+        let f1 = nedo_metal.math_util.v3_add(nedo_metal.math_util.v3_scale(a, dm01), nedo_metal.math_util.v3_scale(b, dm11))
+        let n = nedo_metal.math_util.v3_cross(f0, f1)
+        let det = nedo_metal.math_util.v3_dot(n, n)
+        let ratio = std.f32.max(det, 1.0e-20f32).sqrt()
+        let deriv = if det < 1.0e-20f32 {
+            HANGING_SLOPE
+        } else {
+            (HANGING_BULK * (ratio - 1.0f32) - HANGING_MU) / (2.0f32 * ratio)
+        }
+        let area = cloth.geom.area[f]
+        let p0 = nedo_metal.math_util.v3_scale(
+            nedo_metal.math_util.v3_add(
+                nedo_metal.math_util.v3_scale(f0, HANGING_MU),
+                nedo_metal.math_util.v3_scale(nedo_metal.math_util.v3_cross(f1, n), 2.0f32 * deriv),
+            ),
+            area,
+        )
+        let p1 = nedo_metal.math_util.v3_scale(
+            nedo_metal.math_util.v3_add(
+                nedo_metal.math_util.v3_scale(f1, HANGING_MU),
+                nedo_metal.math_util.v3_scale(nedo_metal.math_util.v3_cross(n, f0), 2.0f32 * deriv),
+            ),
+            area,
+        )
+        let g1 = nedo_metal.math_util.v3_add(nedo_metal.math_util.v3_scale(p0, dm00), nedo_metal.math_util.v3_scale(p1, dm01))
+        let g2 = nedo_metal.math_util.v3_add(nedo_metal.math_util.v3_scale(p0, dm10), nedo_metal.math_util.v3_scale(p1, dm11))
+        let g0 = nedo_metal.math_util.v3_scale(nedo_metal.math_util.v3_add(g1, g2), -1.0f32)
+
+        grad[3u64 * i0] += g0.x
+        grad[3u64 * i0 + 1u64] += g0.y
+        grad[3u64 * i0 + 2u64] += g0.z
+        grad[3u64 * i1] += g1.x
+        grad[3u64 * i1 + 1u64] += g1.y
+        grad[3u64 * i1 + 2u64] += g1.z
+        grad[3u64 * i2] += g2.x
+        grad[3u64 * i2 + 1u64] += g2.y
+        grad[3u64 * i2 + 2u64] += g2.z
+    }
+    grad
+}
+
+priv fn normal_deriv(n: nedo_metal.math_util.Vec3, len: f32, g: nedo_metal.math_util.Vec3) -> nedo_metal.math_util.Vec3 {
+    let proj = nedo_metal.math_util.v3_scale(n, nedo_metal.math_util.v3_dot(n, g))
+    nedo_metal.math_util.v3_scale(nedo_metal.math_util.v3_sub(g, proj), 1.0f32 / len)
+}
+
+pub fn bending_energy(x: [f32], cloth: HangingCloth) -> f32 {
+    let total: f32 = 0.0f32
+    for h in 0u64..cloth.geom.num_hinges {
+        let i0 = cloth.geom.hinges[4u64 * h].to_u64()
+        let i1 = cloth.geom.hinges[4u64 * h + 1u64].to_u64()
+        let i2 = cloth.geom.hinges[4u64 * h + 2u64].to_u64()
+        let i3 = cloth.geom.hinges[4u64 * h + 3u64].to_u64()
+        let x0 = nedo_metal.math_util.v3_at(x, i0)
+        let x1 = nedo_metal.math_util.v3_at(x, i1)
+        let x2 = nedo_metal.math_util.v3_at(x, i2)
+        let x3 = nedo_metal.math_util.v3_at(x, i3)
+        let a = nedo_metal.math_util.v3_sub(x2, x0)
+        let b = nedo_metal.math_util.v3_sub(x3, x0)
+        let c = nedo_metal.math_util.v3_sub(x3, x1)
+        let d = nedo_metal.math_util.v3_sub(x2, x1)
+        let first = nedo_metal.math_util.v3_cross(a, b)
+        let second = nedo_metal.math_util.v3_cross(c, d)
+        let edge = nedo_metal.math_util.v3_sub(x3, x2)
+        let al = nedo_metal.math_util.v3_norm(first)
+        let bl = nedo_metal.math_util.v3_norm(second)
+        let el = nedo_metal.math_util.v3_norm(edge)
+        if al >= 1.0e-6f32 && bl >= 1.0e-6f32 && el >= 1.0e-6f32 {
+            let n1 = nedo_metal.math_util.v3_scale(first, 1.0f32 / al)
+            let n2 = nedo_metal.math_util.v3_scale(second, 1.0f32 / bl)
+            let tan = nedo_metal.math_util.v3_scale(edge, 1.0f32 / el)
+            let axis = nedo_metal.math_util.v3_cross(n1, n2)
+            let cosine = nedo_metal.math_util.v3_dot(n1, n2)
+            let sine = nedo_metal.math_util.v3_dot(tan, axis)
+            let angle = std.f32.atan2(sine, cosine)
+            total += 0.5f32 * cloth.geom.bend_weight[h] * angle * angle
+        }
+    }
+    total
+}
+
+pub fn bending_gradient(x: [f32], cloth: HangingCloth) -> Vec<f32> {
+    let grad = Vec.filled<f32>(cloth.num_verts * 3u64, 0.0f32)
+    for h in 0u64..cloth.geom.num_hinges {
+        let i0 = cloth.geom.hinges[4u64 * h].to_u64()
+        let i1 = cloth.geom.hinges[4u64 * h + 1u64].to_u64()
+        let i2 = cloth.geom.hinges[4u64 * h + 2u64].to_u64()
+        let i3 = cloth.geom.hinges[4u64 * h + 3u64].to_u64()
+        let x0 = nedo_metal.math_util.v3_at(x, i0)
+        let x1 = nedo_metal.math_util.v3_at(x, i1)
+        let x2 = nedo_metal.math_util.v3_at(x, i2)
+        let x3 = nedo_metal.math_util.v3_at(x, i3)
+        let a = nedo_metal.math_util.v3_sub(x2, x0)
+        let b = nedo_metal.math_util.v3_sub(x3, x0)
+        let c = nedo_metal.math_util.v3_sub(x3, x1)
+        let d = nedo_metal.math_util.v3_sub(x2, x1)
+        let first = nedo_metal.math_util.v3_cross(a, b)
+        let second = nedo_metal.math_util.v3_cross(c, d)
+        let edge = nedo_metal.math_util.v3_sub(x3, x2)
+        let al = nedo_metal.math_util.v3_norm(first)
+        let bl = nedo_metal.math_util.v3_norm(second)
+        let el = nedo_metal.math_util.v3_norm(edge)
+        if al >= 1.0e-6f32 && bl >= 1.0e-6f32 && el >= 1.0e-6f32 {
+            let n1 = nedo_metal.math_util.v3_scale(first, 1.0f32 / al)
+            let n2 = nedo_metal.math_util.v3_scale(second, 1.0f32 / bl)
+            let tan = nedo_metal.math_util.v3_scale(edge, 1.0f32 / el)
+            let axis = nedo_metal.math_util.v3_cross(n1, n2)
+            let cosine = nedo_metal.math_util.v3_dot(n1, n2)
+            let sine = nedo_metal.math_util.v3_dot(tan, axis)
+            let angle = std.f32.atan2(sine, cosine)
+            let sc = cloth.geom.bend_weight[h] * angle / (cosine * cosine + sine * sine)
+            let dc = -sine * sc
+            let ds = cosine * sc
+            let g1 = normal_deriv(
+                n1,
+                al,
+                nedo_metal.math_util.v3_add(
+                    nedo_metal.math_util.v3_scale(n2, dc),
+                    nedo_metal.math_util.v3_scale(nedo_metal.math_util.v3_cross(n2, tan), ds),
+                ),
+            )
+            let g2 = normal_deriv(
+                n2,
+                bl,
+                nedo_metal.math_util.v3_add(
+                    nedo_metal.math_util.v3_scale(n1, dc),
+                    nedo_metal.math_util.v3_scale(nedo_metal.math_util.v3_cross(tan, n1), ds),
+                ),
+            )
+            let ge = normal_deriv(tan, el, nedo_metal.math_util.v3_scale(axis, ds))
+            let ga = nedo_metal.math_util.v3_cross(b, g1)
+            let gb = nedo_metal.math_util.v3_cross(g1, a)
+            let gc = nedo_metal.math_util.v3_cross(d, g2)
+            let gd = nedo_metal.math_util.v3_cross(g2, c)
+
+            let gi = nedo_metal.math_util.v3_scale(nedo_metal.math_util.v3_add(ga, gb), -1.0f32)
+            let gj = nedo_metal.math_util.v3_scale(nedo_metal.math_util.v3_add(gc, gd), -1.0f32)
+            let gk = nedo_metal.math_util.v3_sub(nedo_metal.math_util.v3_add(ga, gd), ge)
+            let gl = nedo_metal.math_util.v3_add(nedo_metal.math_util.v3_add(gb, gc), ge)
+
+            grad[3u64 * i0] += gi.x
+            grad[3u64 * i0 + 1u64] += gi.y
+            grad[3u64 * i0 + 2u64] += gi.z
+            grad[3u64 * i1] += gj.x
+            grad[3u64 * i1 + 1u64] += gj.y
+            grad[3u64 * i1 + 2u64] += gj.z
+            grad[3u64 * i2] += gk.x
+            grad[3u64 * i2 + 1u64] += gk.y
+            grad[3u64 * i2 + 2u64] += gk.z
+            grad[3u64 * i3] += gl.x
+            grad[3u64 * i3 + 1u64] += gl.y
+            grad[3u64 * i3 + 2u64] += gl.z
+        }
+    }
+    grad
+}
+
+@derive(Copy)
+pub struct HangingRolloutMetrics {
+    pub vertices: u64
+    pub steps: u64
+    pub iterations_per_step: u64
+    pub simulation_seconds: f64
+    pub max_pin_drift_m: f64
+    pub final_center_of_mass_y_m: f64
+    pub lowest_center_of_mass_y_m: f64
+}
+
+pub struct HangingRollout {
+    pub frames: Vec<Vec<f32>>
+    pub metrics: HangingRolloutMetrics
+}
+
+@derive(Eq, Show)
+pub enum ValidationError {
+    NonFinite { frame: u64, index: u64 }
+    PinDrift { drift: str }
+    CenterOfMassDidNotFall
+}
+
+pub fn validate_rollout(
+    frames: [Vec<f32>],
+    cloth: HangingCloth,
+    sim_seconds: f64,
+    iterations: u64,
+) -> HangingRolloutMetrics fails { ValidationError } {
+    let total_mass: f64 = 0.0
+    for m in cloth.geom.mass {
+        total_mass += m.to_f64()
+    }
+    let max_drift: f64 = 0.0
+    let first_com: f64 = 0.0
+    let second_com: f64 = 0.0
+    let final_com: f64 = 0.0
+    let lowest_com: f64 = std.f64.INFINITY
+
+    for f in 0u64..frames.len() {
+        let frame = frames[f]
+        for idx in 0u64..frame.len() {
+            if !frame[idx].is_finite() {
+                fail ValidationError.NonFinite { frame: f, index: idx }
+            }
+        }
+        let com_y: f64 = 0.0
+        for v in 0u64..cloth.num_verts {
+            com_y += frame[3u64 * v + 1u64].to_f64() * cloth.geom.mass[v].to_f64()
+            if cloth.pinned[v] != 0u32 {
+                for c in 0u64..3u64 {
+                    let d = (frame[3u64 * v + c] - cloth.rest[3u64 * v + c]).abs().to_f64()
+                    if d > max_drift {
+                        max_drift = d
+                    }
+                }
+            }
+        }
+        com_y = com_y / total_mass
+        if f == 0u64 { first_com = com_y }
+        if f == 1u64 { second_com = com_y }
+        if f + 1u64 == frames.len() { final_com = com_y }
+        if com_y < lowest_com { lowest_com = com_y }
+    }
+    if max_drift != 0.0 {
+        fail ValidationError.PinDrift { drift: "$max_drift" }
+    }
+    if frames.len() > 1u64 && (second_com >= first_com || final_com >= first_com) {
+        fail ValidationError.CenterOfMassDidNotFall
+    }
+    HangingRolloutMetrics {
+        vertices: cloth.num_verts,
+        steps: if frames.len() > 0u64 { frames.len() - 1u64 } else { 0u64 },
+        iterations_per_step: iterations,
+        simulation_seconds: sim_seconds,
+        max_pin_drift_m: max_drift,
+        final_center_of_mass_y_m: final_com,
+        lowest_center_of_mass_y_m: lowest_com,
+    }
+}
+
+// Runs the hanging-cloth simulation entirely on Metal (batched 30 iterations per step into one
+// command buffer per step) and returns all `steps + 1` frames.
+pub fn simulate_hanging_cloth(
+    cloth: HangingCloth,
+    weights: nedo_metal.safetensors.CheckpointWeights,
+    net_shader_src: [u8],
+    elastic_shader_src: [u8],
+    steps: u64,
+    iterations: u64,
+) -> (Vec<Vec<f32>>, f64) needs { nedo_metal.gpu.Gpu } fails { nedo_metal.gpu.GpuError } {
+    let nv = cloth.num_verts
+    let unpinned: u64 = 0u64
+    for p in cloth.pinned {
+        if p == 0u32 {
+            unpinned += 1u64
+        }
+    }
+
+    let t0 = std.perf.now_ns()
+    if unpinned == 0u64 {
+        // Fully pinned mesh: zero free degrees of freedom, matches solver.py shortcut.
+        let frames = Vec.with_capacity<Vec<f32>>(steps + 1u64)
+        for _ in 0u64..(steps + 1u64) {
+            frames.push(cloth.rest.clone())
+        }
+        let elapsed = (std.perf.now_ns() - t0).to_f64() * 1.0e-9
+        return (frames, elapsed)
+    }
+
+    let net = nedo_metal.network.Fp32Network.create(net_shader_src, weights, nv, unpinned)?
+    defer nedo_metal.network.Fp32Network.destroy(move net)
+
+    let el_lib = nedo_metal.gpu.Gpu.compile_library(elastic_shader_src, true)?
+    defer nedo_metal.gpu.Gpu.destroy_library(move el_lib)
+    let p_vert = nedo_metal.gpu.Gpu.create_pipeline(el_lib, "nedo_hanging_vertex_gradient")?
+    defer nedo_metal.gpu.Gpu.destroy_pipeline(move p_vert)
+    let p_elastic = nedo_metal.gpu.Gpu.create_pipeline(el_lib, "nedo_device_elastic_gradient")?
+    defer nedo_metal.gpu.Gpu.destroy_pipeline(move p_elastic)
+    let p_gather = nedo_metal.gpu.Gpu.create_pipeline(el_lib, "nedo_gather_elastic_gradient")?
+    defer nedo_metal.gpu.Gpu.destroy_pipeline(move p_gather)
+
+    let b_rest = nedo_metal.gpu.create_buffer_f32(cloth.rest.view_of())?
+    defer nedo_metal.gpu.Gpu.destroy_buffer(move b_rest)
+    let b_x = nedo_metal.gpu.create_buffer_f32(cloth.rest.view_of())?
+    defer nedo_metal.gpu.Gpu.destroy_buffer(move b_x)
+    let b_inertial = nedo_metal.gpu.create_buffer_f32(cloth.rest.view_of())?
+    defer nedo_metal.gpu.Gpu.destroy_buffer(move b_inertial)
+    let b_prev_grad = nedo_metal.gpu.Gpu.create_buffer(nv * 3u64 * 4u64)?
+    defer nedo_metal.gpu.Gpu.destroy_buffer(move b_prev_grad)
+    let b_prev_upd = nedo_metal.gpu.Gpu.create_buffer(nv * 3u64 * 4u64)?
+    defer nedo_metal.gpu.Gpu.destroy_buffer(move b_prev_upd)
+    let b_log_scale = nedo_metal.gpu.create_buffer_f32([
+        nedo_metal.network.INIT_LOG_SCALE,
+        nedo_metal.network.INIT_LOG_SCALE,
+        nedo_metal.network.INIT_LOG_SCALE,
+    ])?
+    defer nedo_metal.gpu.Gpu.destroy_buffer(move b_log_scale)
+    let b_pinned = nedo_metal.gpu.Gpu.create_buffer(nv * 4u64)?
+    defer nedo_metal.gpu.Gpu.destroy_buffer(move b_pinned)
+    nedo_metal.gpu.upload_u32(b_pinned, 0u64, cloth.pinned.view_of())?
+
+    let b_indices = nedo_metal.gpu.create_buffer_i32(cloth.graph.indices.view_of())?
+    defer nedo_metal.gpu.Gpu.destroy_buffer(move b_indices)
+    let b_degree = nedo_metal.gpu.create_buffer_i32(cloth.graph.degree.view_of())?
+    defer nedo_metal.gpu.Gpu.destroy_buffer(move b_degree)
+    let b_faces = nedo_metal.gpu.create_buffer_i32(cloth.faces.view_of())?
+    defer nedo_metal.gpu.Gpu.destroy_buffer(move b_faces)
+    let b_hinges = nedo_metal.gpu.create_buffer_i32(cloth.geom.hinges.view_of())?
+    defer nedo_metal.gpu.Gpu.destroy_buffer(move b_hinges)
+    let b_dm = nedo_metal.gpu.create_buffer_f32(cloth.geom.dm_inv.view_of())?
+    defer nedo_metal.gpu.Gpu.destroy_buffer(move b_dm)
+    let b_area = nedo_metal.gpu.create_buffer_f32(cloth.geom.area.view_of())?
+    defer nedo_metal.gpu.Gpu.destroy_buffer(move b_area)
+    let b_bweight = nedo_metal.gpu.create_buffer_f32(cloth.geom.bend_weight.view_of())?
+    defer nedo_metal.gpu.Gpu.destroy_buffer(move b_bweight)
+    let b_mass = nedo_metal.gpu.create_buffer_f32(cloth.geom.mass.view_of())?
+    defer nedo_metal.gpu.Gpu.destroy_buffer(move b_mass)
+    let b_offsets = nedo_metal.gpu.create_buffer_i32(cloth.geom.gather_offsets.view_of())?
+    defer nedo_metal.gpu.Gpu.destroy_buffer(move b_offsets)
+    let b_corners = nedo_metal.gpu.create_buffer_i32(cloth.geom.gather_corners.view_of())?
+    defer nedo_metal.gpu.Gpu.destroy_buffer(move b_corners)
+
+    let elastic_rows = if cloth.num_faces > cloth.geom.num_hinges { cloth.num_faces } else { cloth.geom.num_hinges }
+    let b_base_grad = nedo_metal.gpu.Gpu.create_buffer(nv * 3u64 * 4u64)?
+    defer nedo_metal.gpu.Gpu.destroy_buffer(move b_base_grad)
+    let b_terms = nedo_metal.gpu.Gpu.create_buffer(elastic_rows * 21u64 * 4u64)?
+    defer nedo_metal.gpu.Gpu.destroy_buffer(move b_terms)
+    let b_grad = nedo_metal.gpu.Gpu.create_buffer(nv * 3u64 * 4u64)?
+    defer nedo_metal.gpu.Gpu.destroy_buffer(move b_grad)
+
+    let x_host = cloth.rest.clone()
+    let v_host = Vec.filled<f32>(nv * 3u64, 0.0f32)
+    let frames = Vec.with_capacity<Vec<f32>>(steps + 1u64)
+    frames.push(x_host.clone())
+
+    let cmds = Vec.new<nedo_metal.gpu.DispatchCmd>()
+    let max_deg = cloth.graph.max_deg.to_u32()
+    let nv32 = nv.to_u32()
+    let nf32 = cloth.num_faces.to_u32()
+    let nh32 = cloth.geom.num_hinges.to_u32()
+    let erows32 = elastic_rows.to_u32()
+
+    let sim_start = std.perf.now_ns()
+    for _ in 0u64..steps {
+        // Compute inertial target on host (tiny: 289 verts = 867 floats)
+        let inertial = Vec.with_capacity<f32>(nv * 3u64)
+        for v in 0u64..nv {
+            if cloth.pinned[v] != 0u32 {
+                inertial.push(cloth.rest[3u64 * v])
+                inertial.push(cloth.rest[3u64 * v + 1u64])
+                inertial.push(cloth.rest[3u64 * v + 2u64])
+            } else {
+                inertial.push(x_host[3u64 * v] + HANGING_DT * v_host[3u64 * v])
+                inertial.push(x_host[3u64 * v + 1u64] + HANGING_DT * v_host[3u64 * v + 1u64])
+                inertial.push(x_host[3u64 * v + 2u64] + HANGING_DT * v_host[3u64 * v + 2u64])
+            }
+        }
+        nedo_metal.gpu.upload_f32(b_inertial, 0u64, inertial.view_of())?
+        nedo_metal.gpu.upload_f32(b_x, 0u64, inertial.view_of())?
+
+        // Batch ALL `iterations` (e.g. 30) into ONE Metal command buffer!
+        cmds.clear()
+        for _ in 0u64..iterations {
+            let cv = nedo_metal.gpu.cmd_compute(p_vert, nv32, 128u32)?
+            nedo_metal.gpu.cmd_bind(mut cv, b_x)?
+            nedo_metal.gpu.cmd_bind(mut cv, b_inertial)?
+            nedo_metal.gpu.cmd_bind(mut cv, b_mass)?
+            nedo_metal.gpu.cmd_bind(mut cv, b_base_grad)?
+            nedo_metal.gpu.cmd_push_i32(mut cv, nv32.to_i32())?
+            cmds.push(move cv)
+
+            let ce = nedo_metal.gpu.cmd_compute(p_elastic, erows32, 128u32)?
+            nedo_metal.gpu.cmd_bind(mut ce, b_x)?
+            nedo_metal.gpu.cmd_bind(mut ce, b_faces)?
+            nedo_metal.gpu.cmd_bind(mut ce, b_hinges)?
+            nedo_metal.gpu.cmd_bind(mut ce, b_dm)?
+            nedo_metal.gpu.cmd_bind(mut ce, b_area)?
+            nedo_metal.gpu.cmd_bind(mut ce, b_bweight)?
+            nedo_metal.gpu.cmd_bind(mut ce, b_terms)?
+            nedo_metal.gpu.cmd_push_i32(mut ce, nf32.to_i32())?
+            nedo_metal.gpu.cmd_push_i32(mut ce, nh32.to_i32())?
+            nedo_metal.gpu.cmd_push_f32(mut ce, HANGING_MU)?
+            nedo_metal.gpu.cmd_push_f32(mut ce, HANGING_BULK)?
+            nedo_metal.gpu.cmd_push_f32(mut ce, HANGING_SLOPE)?
+            cmds.push(move ce)
+
+            let cg = nedo_metal.gpu.cmd_compute(p_gather, nv32, 128u32)?
+            nedo_metal.gpu.cmd_bind(mut cg, b_base_grad)?
+            nedo_metal.gpu.cmd_bind(mut cg, b_terms)?
+            nedo_metal.gpu.cmd_bind(mut cg, b_offsets)?
+            nedo_metal.gpu.cmd_bind(mut cg, b_corners)?
+            nedo_metal.gpu.cmd_bind(mut cg, b_grad)?
+            nedo_metal.gpu.cmd_push_i32(mut cg, nv32.to_i32())?
+            cmds.push(move cg)
+
+            net.encode_forward(
+                b_grad,
+                b_prev_grad,
+                b_prev_upd,
+                b_log_scale,
+                b_pinned,
+                b_indices,
+                b_degree,
+                max_deg,
+                mut cmds,
+            )?
+
+            let cu = nedo_metal.gpu.cmd_compute(net.p_hanging_apply, nv32 * 3u32, 128u32)?
+            nedo_metal.gpu.cmd_bind(mut cu, b_x)?
+            nedo_metal.gpu.cmd_bind(mut cu, b_rest)?
+            nedo_metal.gpu.cmd_bind(mut cu, net.buf_update)?
+            nedo_metal.gpu.cmd_bind(mut cu, net.buf_raw)?
+            nedo_metal.gpu.cmd_bind(mut cu, b_pinned)?
+            nedo_metal.gpu.cmd_bind(mut cu, b_prev_grad)?
+            nedo_metal.gpu.cmd_bind(mut cu, b_prev_upd)?
+            nedo_metal.gpu.cmd_push_u32(mut cu, nv32)?
+            cmds.push(move cu)
+        }
+        nedo_metal.gpu.Gpu.submit_batch(cmds.view_of())?
+
+        let next_x = nedo_metal.gpu.download_f32(b_x, 0u64, nv * 3u64)?
+        for k in 0u64..(nv * 3u64) {
+            v_host[k] = (next_x[k] - x_host[k]) / HANGING_DT
+        }
+        x_host = next_x
+        frames.push(x_host.clone())
+    }
+    let sim_elapsed = (std.perf.now_ns() - sim_start).to_f64() * 1.0e-9
+    (frames, sim_elapsed)
+}

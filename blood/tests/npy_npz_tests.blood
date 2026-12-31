@@ -1,0 +1,177 @@
+namespace nedo_metal.tests.npy_npz
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 255u16).to_u8())
+    out.push(((v >> 8u16) & 255u16).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+// Build a minimal valid ZIP archive with two entries:
+//   entry 1: Stored (method 0)
+//   entry 2: Raw Deflate (method 8)
+priv fn build_two_entry_npz(
+    name1: str,
+    raw1: [u8],
+    name2: str,
+    raw2: [u8],
+    comp2: [u8],
+) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let n1_bytes = std.bytes.of_str(name1)
+    let n2_bytes = std.bytes.of_str(name2)
+
+    // Local File Header 1 (Stored)
+    let lfh1_off = out.len().to_u32()
+    push_u32_le(mut out, 0x04034b50u32)
+    push_u16_le(mut out, 20u16)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16) // method 0: Stored
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, raw1.len().to_u32())
+    push_u32_le(mut out, raw1.len().to_u32())
+    push_u16_le(mut out, n1_bytes.len().to_u16())
+    push_u16_le(mut out, 0u16)
+    for b in n1_bytes { out.push(b) }
+    for b in raw1 { out.push(b) }
+
+    // Local File Header 2 (Deflate)
+    let lfh2_off = out.len().to_u32()
+    push_u32_le(mut out, 0x04034b50u32)
+    push_u16_le(mut out, 20u16)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 8u16) // method 8: Deflate
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, comp2.len().to_u32())
+    push_u32_le(mut out, raw2.len().to_u32())
+    push_u16_le(mut out, n2_bytes.len().to_u16())
+    push_u16_le(mut out, 0u16)
+    for b in n2_bytes { out.push(b) }
+    for b in comp2 { out.push(b) }
+
+    // Central Directory
+    let cd_off = out.len().to_u32()
+    // CD Entry 1
+    push_u32_le(mut out, 0x02014b50u32)
+    push_u16_le(mut out, 20u16)
+    push_u16_le(mut out, 20u16)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16) // Stored
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, raw1.len().to_u32())
+    push_u32_le(mut out, raw1.len().to_u32())
+    push_u16_le(mut out, n1_bytes.len().to_u16())
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, lfh1_off)
+    for b in n1_bytes { out.push(b) }
+
+    // CD Entry 2
+    push_u32_le(mut out, 0x02014b50u32)
+    push_u16_le(mut out, 20u16)
+    push_u16_le(mut out, 20u16)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 8u16) // Deflate
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, comp2.len().to_u32())
+    push_u32_le(mut out, raw2.len().to_u32())
+    push_u16_le(mut out, n2_bytes.len().to_u16())
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u32_le(mut out, 0u32)
+    push_u32_le(mut out, lfh2_off)
+    for b in n2_bytes { out.push(b) }
+
+    let cd_size = out.len().to_u32() - cd_off
+
+    // EOCD
+    push_u32_le(mut out, 0x06054b50u32)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 2u16)
+    push_u16_le(mut out, 2u16)
+    push_u32_le(mut out, cd_size)
+    push_u32_le(mut out, cd_off)
+    push_u16_le(mut out, 0u16)
+    out
+}
+
+test "npy_f32_and_i64_roundtrip" {
+    let vals = [1.25f32, -3.5f32, 0.0f32, 42.0f32, -0.125f32, 7.0f32]
+    let enc = nedo_metal.npy_npz.encode_npy_f32([2u64, 3u64], vals)
+    let dec = nedo_metal.npy_npz.parse_npy(enc.view_of())?
+    assert dec.descr == "<f4"
+    assert dec.shape.len() == 2u64
+    assert dec.shape[0u64] == 2u64
+    assert dec.shape[1u64] == 3u64
+    let out = nedo_metal.npy_npz.npy_to_f32(dec)?
+    assert out.len() == 6u64
+    for i in 0u64..6u64 {
+        assert out[i] == vals[i]
+    }
+
+    let steps = [0i64, 10i64, 20i64, 30i64]
+    let enc_s = nedo_metal.npy_npz.encode_npy_i64([4u64], steps)
+    let dec_s = nedo_metal.npy_npz.parse_npy(enc_s.view_of())?
+    assert dec_s.descr == "<i8"
+    assert dec_s.shape.len() == 1u64
+    assert dec_s.shape[0u64] == 4u64
+    let out_s = nedo_metal.npy_npz.npy_to_i32(dec_s)?
+    assert out_s[0u64] == 0i32
+    assert out_s[3u64] == 30i32
+}
+
+test "parse_npz_handles_stored_and_deflate_entries" {
+    let pos_vals = [1.0f32, 2.0f32, -3.25f32, 4.5f32, 5.0f32, 6.75f32]
+    let raw_pos = nedo_metal.npy_npz.encode_npy_f32([2u64, 3u64], pos_vals)
+    let step_vals = [0i64, 10i64, 20i64, 30i64, 40i64, 50i64]
+    let raw_steps = nedo_metal.npy_npz.encode_npy_i64([6u64], step_vals)
+    let comp_steps = std.compress.deflate.deflate(raw_steps.view_of())
+
+    let archive = build_two_entry_npz(
+        "positions.npy",
+        raw_pos.view_of(),
+        "steps.npy",
+        raw_steps.view_of(),
+        comp_steps.view_of(),
+    )
+    let entries = nedo_metal.npy_npz.parse_npz(archive.view_of())?
+
+    let got_pos_bytes = entries.get("positions.npy")?
+    let pos_arr = nedo_metal.npy_npz.parse_npy(got_pos_bytes.view_of())?
+    let pos_out = nedo_metal.npy_npz.npy_to_f32(pos_arr)?
+    assert pos_out.len() == 6u64
+    for i in 0u64..6u64 {
+        assert pos_out[i] == pos_vals[i]
+    }
+
+    let got_steps_bytes = entries.get("steps.npy")?
+    let steps_arr = nedo_metal.npy_npz.parse_npy(got_steps_bytes.view_of())?
+    let steps_out = nedo_metal.npy_npz.npy_to_i32(steps_arr)?
+    assert steps_out.len() == 6u64
+    assert steps_out[0u64] == 0i32
+    assert steps_out[5u64] == 50i32
+}
+
+test "sha256_known_vector" {
+    let hex = nedo_metal.npy_npz.sha256_hex("abc")
+    assert hex == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}

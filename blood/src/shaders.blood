@@ -1,0 +1,53 @@
+namespace nedo_metal.shaders
+
+priv fn exe_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let raw = std.os.argv0_bytes()
+    let .Some(b) = raw else { return .None }
+    let s = std.text.from_utf8_lossy(b.view_of())
+    if s.is_empty() {
+        return .None
+    }
+    let resolved = std.sys.Fs.resolve(s) catch { std.sys.IoError { .. } => s }
+    let parent = std.path.parent(resolved) catch { NotFound { .. } => return .None }
+    if parent.is_empty() { .None } else { .Some(parent) }
+}
+
+pub fn load_shader_source(filename: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let p1 = std.path.join("shaders", filename)
+    if std.sys.Fs.exists(p1) ?? false {
+        return std.sys.Fs.read(p1)?
+    }
+    let p2 = std.path.join("blood/shaders", filename)
+    if std.sys.Fs.exists(p2) ?? false {
+        return std.sys.Fs.read(p2)?
+    }
+    if exe_dir() is .Some(ed) {
+        let p3 = std.path.join(std.path.join(ed, "shaders"), filename)
+        if std.sys.Fs.exists(p3) ?? false {
+            return std.sys.Fs.read(p3)?
+        }
+        let p4 = std.path.join(std.path.join(ed, "blood/shaders"), filename)
+        if std.sys.Fs.exists(p4) ?? false {
+            return std.sys.Fs.read(p4)?
+        }
+    }
+    std.sys.Fs.read(p1)?
+}
+
+pub fn load_shader_source_from(assets_dir: Option<str>, filename: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    if assets_dir is .Some(base) {
+        let p_a = std.path.join(std.path.join(base, "shaders"), filename)
+        if std.sys.Fs.exists(p_a) ?? false {
+            return std.sys.Fs.read(p_a)?
+        }
+        let p_b = std.path.join(std.path.join(base, "blood/shaders"), filename)
+        if std.sys.Fs.exists(p_b) ?? false {
+            return std.sys.Fs.read(p_b)?
+        }
+        let p_c = std.path.join(base, filename)
+        if std.sys.Fs.exists(p_c) ?? false {
+            return std.sys.Fs.read(p_c)?
+        }
+    }
+    load_shader_source(filename)?
+}

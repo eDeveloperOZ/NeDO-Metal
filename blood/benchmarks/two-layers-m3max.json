@@ -1,0 +1,54 @@
+{
+  "toolchain": "blood v0.0.28 (--opt 3)",
+  "safe_math": true,
+  "command": "./blood/nedo-metal-blood demo two-layers --data outputs/nedo-examples/two-layers --rollout-dir outputs/blood-two-layers-full-rollout --iterations 5 --no-render --overwrite",
+  "audit_command": "uv run --locked --python 3.12 --extra garments --extra intersections python benchmarks/audit_two_layers.py --data outputs/nedo-examples/two-layers --rollout outputs/blood-two-layers-full-rollout",
+  "result": {
+    "scene": "two-layers",
+    "backend": "metal-blood",
+    "device": "Apple M3 Max",
+    "vertices": 23059,
+    "triangles": 45411,
+    "body_triangles": 13776,
+    "iterations": 5,
+    "steps": 4040,
+    "dt": 0.0033333333333333335,
+    "query_radius_m": 0.007000000216066837,
+    "simulation_seconds": 132.027140905,
+    "effective_fps": 6.119953779665619,
+    "contact_refreshes": 9718,
+    "frame_stride": 10,
+    "first_step_seconds": 0.43475375000000005
+  },
+  "cgal_audit": {
+    "frames": 405,
+    "frame_rate_hz": 30,
+    "categories": [
+      "self",
+      "layer",
+      "body"
+    ],
+    "mean_pairs_per_frame": [
+      0.0,
+      0.0,
+      0.5333333333333333
+    ],
+    "max_pairs_per_frame": [
+      0,
+      0,
+      46
+    ],
+    "frames_with_pairs": [
+      0,
+      0,
+      15
+    ]
+  },
+  "python_m3max_baseline_reference": {
+    "simulation_seconds": 282.06,
+    "contact_refreshes": 10035,
+    "cgal_frames_with_pairs": [0, 0, 28],
+    "cgal_mean_body_pairs": 1.48,
+    "cgal_max_body_pairs": 77
+  }
+}

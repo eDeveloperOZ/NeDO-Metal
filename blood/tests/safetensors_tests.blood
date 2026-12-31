@@ -1,0 +1,36 @@
+namespace nedo_metal.tests.safetensors
+
+test "load_real_nedo_checkpoint_all_24_tensors" {
+    provide { std.sys.Host } {
+        let path = nedo_metal.safetensors.resolve_checkpoint_path()
+        let w = nedo_metal.safetensors.load_checkpoint(path)?
+        assert w.input_enc_0_w.len() == 96u64 * 9u64
+        assert w.input_enc_0_b.len() == 96u64
+        assert w.input_enc_2_w.len() == 96u64 * 96u64
+        assert w.norm1_w.len() == 96u64
+        assert w.proj_w.len() == 96u64 * 96u64
+        assert w.mlp_0_w.len() == 384u64 * 96u64
+        assert w.mlp_2_w.len() == 96u64 * 384u64
+        assert w.out_norm_w.len() == 96u64
+        assert w.dir_0_w.len() == 96u64 * 96u64
+        assert w.dir_2_w.len() == 3u64 * 96u64
+        assert w.scale_0_w.len() == 96u64 * 96u64
+        assert w.scale_2_w.len() == 3u64 * 96u64
+        assert w.scale_2_b.len() == 3u64
+    }
+}
+
+test "reject_truncated_safetensors_header" {
+    let bad: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let failed = try {
+        let _ = nedo_metal.safetensors.parse_checkpoint(bad)?
+        false
+    } catch {
+        nedo_metal.safetensors.SafetensorsError.InvalidHeader { .. } => true
+        nedo_metal.safetensors.SafetensorsError.InvalidTensor { .. }
+        | nedo_metal.safetensors.SafetensorsError.MissingTensor { .. }
+        | nedo_metal.safetensors.SafetensorsError.UnexpectedCount { .. }
+        | nedo_metal.safetensors.SafetensorsError.NonFiniteValue { .. } => false
+    }
+    assert failed
+}

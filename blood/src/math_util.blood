@@ -1,0 +1,377 @@
+namespace nedo_metal.math_util
+
+@derive(Copy, Eq)
+pub struct Vec3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+@derive(Copy, Eq)
+pub struct Vec3d {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+pub fn v3(x: f32, y: f32, z: f32) -> Vec3 { Vec3 { x, y, z } }
+pub fn v3_zero() -> Vec3 { Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 } }
+pub fn v3_at(buf: [f32], i: u64) -> Vec3 {
+    Vec3 { x: buf[3u64 * i], y: buf[3u64 * i + 1u64], z: buf[3u64 * i + 2u64] }
+}
+pub fn v3_add(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+pub fn v3_sub(a: Vec3, b: Vec3) -> Vec3 { Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+pub fn v3_scale(a: Vec3, s: f32) -> Vec3 { Vec3 { x: a.x * s, y: a.y * s, z: a.z * s } }
+pub fn v3_dot(a: Vec3, b: Vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn v3_cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+pub fn v3_norm_sq(a: Vec3) -> f32 { v3_dot(a, a) }
+pub fn v3_norm(a: Vec3) -> f32 { v3_norm_sq(a).sqrt() }
+pub fn v3_min(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: std.f32.min(a.x, b.x),
+        y: std.f32.min(a.y, b.y),
+        z: std.f32.min(a.z, b.z),
+    }
+}
+pub fn v3_max(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: std.f32.max(a.x, b.x),
+        y: std.f32.max(a.y, b.y),
+        z: std.f32.max(a.z, b.z),
+    }
+}
+
+pub fn v3d(x: f64, y: f64, z: f64) -> Vec3d { Vec3d { x, y, z } }
+pub fn v3d_from_f32(v: Vec3) -> Vec3d { Vec3d { x: v.x.to_f64(), y: v.y.to_f64(), z: v.z.to_f64() } }
+pub fn v3d_sub(a: Vec3d, b: Vec3d) -> Vec3d { Vec3d { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+pub fn v3d_dot(a: Vec3d, b: Vec3d) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn v3d_cross(a: Vec3d, b: Vec3d) -> Vec3d {
+    Vec3d {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+// 10-bit Morton bit-spreading matching `metal_search.py`.
+priv fn spread_bits(x: u32) -> u32 {
+    let v = (x | (x << 16u32)) & 0x030000FFu32
+    v = (v | (v << 8u32)) & 0x0300F00Fu32
+    v = (v | (v << 4u32)) & 0x030C30C3u32
+    (v | (v << 2u32)) & 0x09249249u32
+}
+
+@derive(Copy, Eq)
+priv struct MortonKey {
+    code: u32
+    index: i32
+}
+
+pub fn morton_order(points: [f32], num_points: u64) -> Vec<i32> {
+    if num_points == 0u64 {
+        return Vec.new<i32>()
+    }
+    let lo = v3_at(points, 0u64)
+    let hi = lo
+    for i in 1u64..num_points {
+        let p = v3_at(points, i)
+        lo = v3_min(lo, p)
+        hi = v3_max(hi, p)
+    }
+    let ex = std.f32.max(hi.x - lo.x, 1.0e-7f32)
+    let ey = std.f32.max(hi.y - lo.y, 1.0e-7f32)
+    let ez = std.f32.max(hi.z - lo.z, 1.0e-7f32)
+
+    let keys = Vec.with_capacity<MortonKey>(num_points)
+    for i in 0u64..num_points {
+        let p = v3_at(points, i)
+        let qx = (((p.x - lo.x) / ex) * 1023.0f32).to_u32()
+        let qy = (((p.y - lo.y) / ey) * 1023.0f32).to_u32()
+        let qz = (((p.z - lo.z) / ez) * 1023.0f32).to_u32()
+        let code = spread_bits(qx) | (spread_bits(qy) << 1u32) | (spread_bits(qz) << 2u32)
+        keys.push(MortonKey { code, index: i.to_i32() })
+    }
+    keys.sort_by { (a: MortonKey, b: MortonKey) -> Ordering =>
+        if a.code < b.code {
+            Ordering.Less
+        } else if a.code > b.code {
+            Ordering.Greater
+        } else if a.index < b.index {
+            Ordering.Less
+        } else if a.index > b.index {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    let out = Vec.with_capacity<i32>(num_points)
+    for k in keys {
+        out.push(k.index)
+    }
+    out
+}
+
+pub fn primitive_centroids(points: [f32], ids: [i32], num_prims: u64, k_verts: u64) -> Vec<f32> {
+    let inv = 1.0f32 / k_verts.to_f32()
+    let out = Vec.with_capacity<f32>(num_prims * 3u64)
+    for p in 0u64..num_prims {
+        let sx: f32 = 0.0f32
+        let sy: f32 = 0.0f32
+        let sz: f32 = 0.0f32
+        for k in 0u64..k_verts {
+            let vid = ids[p * k_verts + k].to_u64()
+            sx += points[3u64 * vid]
+            sy += points[3u64 * vid + 1u64]
+            sz += points[3u64 * vid + 2u64]
+        }
+        out.push(sx * inv)
+        out.push(sy * inv)
+        out.push(sz * inv)
+    }
+    out
+}
+
+pub struct GraphNeighbors {
+    pub indices: Vec<i32>   // [num_verts * max_deg]
+    pub degree: Vec<i32>    // [num_verts]
+    pub max_deg: u64
+}
+
+// Exact port of `graph_neighbors(edges, vertices)` from `network.py`:
+// 1) dst <- src, 2) src <- dst, 3) self loop, padded with `num_verts`.
+pub fn build_graph_neighbors(edges: [i32], num_edges: u64, num_verts: u64) -> GraphNeighbors {
+    let rows = Vec.with_capacity<Vec<i32>>(num_verts)
+    for _ in 0u64..num_verts {
+        rows.push(Vec.new<i32>())
+    }
+    for e in 0u64..num_edges {
+        let src = edges[2u64 * e]
+        let dst = edges[2u64 * e + 1u64]
+        rows[dst.to_u64()].push(src)
+    }
+    for e in 0u64..num_edges {
+        let src = edges[2u64 * e]
+        let dst = edges[2u64 * e + 1u64]
+        rows[src.to_u64()].push(dst)
+    }
+    let degree = Vec.with_capacity<i32>(num_verts)
+    let max_deg: u64 = 1u64
+    for i in 0u64..num_verts {
+        rows[i].push(i.to_i32())
+        let d = rows[i].len()
+        if d > max_deg {
+            max_deg = d
+        }
+        degree.push(d.to_i32())
+    }
+    let indices = Vec.filled<i32>(num_verts * max_deg, num_verts.to_i32())
+    for i in 0u64..num_verts {
+        let row_len = rows[i].len()
+        for k in 0u64..row_len {
+            indices[i * max_deg + k] = rows[i][k]
+        }
+    }
+    GraphNeighbors { indices, degree, max_deg }
+}
+
+pub struct RestGeometry {
+    pub num_edges: u64
+    pub num_hinges: u64
+    pub edges: Vec<i32>         // [num_edges * 2]
+    pub hinges: Vec<i32>        // [num_hinges * 4]
+    pub bend_weight: Vec<f32>   // [num_hinges]
+    pub dm_inv: Vec<f32>        // [num_faces * 4] row-major [dm00, dm01, dm10, dm11]
+    pub area: Vec<f32>          // [num_faces]
+    pub mass: Vec<f32>          // [num_verts]
+    pub gather_offsets: Vec<i32> // [num_verts + 1]
+    pub gather_corners: Vec<i32> // [3 * num_faces + 4 * num_hinges]
+}
+
+@derive(Copy, Eq)
+priv struct VertexSlot {
+    vertex: i32
+    slot: i32
+}
+
+priv fn edge_key(a: i32, b: i32) -> u64 {
+    let lo: u64 = if a < b { a.to_u64() } else { b.to_u64() }
+    let hi: u64 = if a < b { b.to_u64() } else { a.to_u64() }
+    (lo << 32u64) | hi
+}
+
+// Computes rest-pose dm_inv, triangle areas, lumped vertex mass, sorted edges,
+// hinges, bend weights, and sorted elastic-gather CSR (matching `cloth.py` and `scene.py`).
+// `sort_hinges`: true for hanging cloth (`cloth.py`), false for two-layers (`scene.py`).
+pub fn compute_rest_geometry(
+    rest: [f32],
+    num_verts: u64,
+    faces: [i32],
+    num_faces: u64,
+    density: f32,
+    bend_k: f32,
+    sort_hinges: bool,
+) -> RestGeometry {
+    let dm_inv = Vec.with_capacity<f32>(num_faces * 4u64)
+    let area = Vec.with_capacity<f32>(num_faces)
+    let mass = Vec.filled<f32>(num_verts, 0.0f32)
+
+    // Adjacent map preserves insertion order in Blood `Map`.
+    let adj_keys = Vec.new<u64>()
+    let adj_tips = Map.new<u64, Vec<i32>>()
+
+    for f in 0u64..num_faces {
+        let i0 = faces[3u64 * f]
+        let i1 = faces[3u64 * f + 1u64]
+        let i2 = faces[3u64 * f + 2u64]
+        let p = v3_at(rest, i0.to_u64())
+        let q = v3_at(rest, i1.to_u64())
+        let r = v3_at(rest, i2.to_u64())
+        let u = v3_sub(q, p)
+        let v = v3_sub(r, p)
+        let n = v3_cross(u, v)
+        let dbl_area = v3_norm(n)
+        let u_len = v3_norm(u)
+        let b0 = v3_scale(u, 1.0f32 / u_len)
+        let n_unit = v3_scale(n, 1.0f32 / dbl_area)
+        let b1 = v3_cross(n_unit, b0)
+        // dm = [b0; b1] @ [u, v]
+        let dm00 = v3_dot(b0, u)
+        let dm01 = v3_dot(b0, v)
+        let dm10 = v3_dot(b1, u)
+        let dm11 = v3_dot(b1, v)
+        let det = dm00 * dm11 - dm01 * dm10
+        let inv_det = 1.0f32 / det
+        dm_inv.push(dm11 * inv_det)
+        dm_inv.push(-dm01 * inv_det)
+        dm_inv.push(-dm10 * inv_det)
+        dm_inv.push(dm00 * inv_det)
+
+        area.push(dbl_area * 0.5f32)
+
+        let triples = [(i0, i1, i2), (i1, i2, i0), (i2, i0, i1)]
+        for tri in triples {
+            let k = edge_key(tri.0, tri.1)
+            let maybe = adj_tips.remove(k)
+            if maybe is .Some(tips) {
+                tips.push(tri.2)
+                adj_tips.insert(k, move tips)
+            } else {
+                adj_keys.push(k)
+                let tips = Vec.new<i32>()
+                tips.push(tri.2)
+                adj_tips.insert(k, move tips)
+            }
+        }
+    }
+
+    // Accumulate vertex masses in corner-major order (all corner 0, then 1, then 2)
+    // matching `for corner in faces.T: np.add.at(mass, corner, density * double_area / 6)`.
+    for c in 0u64..3u64 {
+        for f in 0u64..num_faces {
+            let v_idx = faces[3u64 * f + c].to_u64()
+            mass[v_idx] += density * (area[f] * 2.0f32) / 6.0f32
+        }
+    }
+
+    let sorted_keys = adj_keys.clone()
+    sorted_keys.sort()
+
+    let num_edges = sorted_keys.len()
+    let edges = Vec.with_capacity<i32>(num_edges * 2u64)
+    for k in sorted_keys {
+        edges.push((k >> 32u64).to_i32())
+        edges.push((k & 0xFFFFFFFFu64).to_i32())
+    }
+
+    let hinge_order = if sort_hinges { sorted_keys } else { adj_keys }
+    let hinges = Vec.new<i32>()
+    let bend_weight = Vec.new<f32>()
+    for k in hinge_order {
+        if adj_tips.get_view(k) is .Some(tips) {
+            if tips.len() == 2u64 {
+                let e0 = (k >> 32u64).to_i32()
+                let e1 = (k & 0xFFFFFFFFu64).to_i32()
+                hinges.push(tips[0u64])
+                hinges.push(tips[1u64])
+                hinges.push(e0)
+                hinges.push(e1)
+                let p2 = v3_at(rest, e0.to_u64())
+                let p3 = v3_at(rest, e1.to_u64())
+                bend_weight.push(bend_k * v3_norm(v3_sub(p3, p2)))
+            }
+        }
+    }
+    let num_hinges = bend_weight.len()
+
+    // Build gather CSR matching `elastic_metal.py` (`slot = 7*r + corner`, sorted by `(vertex, slot)`).
+    let pairs = Vec.with_capacity<VertexSlot>(num_faces * 3u64 + num_hinges * 4u64)
+    for r in 0u64..num_faces {
+        let base = (r * 7u64).to_i32()
+        pairs.push(VertexSlot { vertex: faces[3u64 * r], slot: base })
+        pairs.push(VertexSlot { vertex: faces[3u64 * r + 1u64], slot: base + 1i32 })
+        pairs.push(VertexSlot { vertex: faces[3u64 * r + 2u64], slot: base + 2i32 })
+    }
+    for r in 0u64..num_hinges {
+        let base = (r * 7u64).to_i32()
+        pairs.push(VertexSlot { vertex: hinges[4u64 * r], slot: base + 3i32 })
+        pairs.push(VertexSlot { vertex: hinges[4u64 * r + 1u64], slot: base + 4i32 })
+        pairs.push(VertexSlot { vertex: hinges[4u64 * r + 2u64], slot: base + 5i32 })
+        pairs.push(VertexSlot { vertex: hinges[4u64 * r + 3u64], slot: base + 6i32 })
+    }
+    pairs.sort_by { (a: VertexSlot, b: VertexSlot) -> Ordering =>
+        if a.vertex < b.vertex {
+            Ordering.Less
+        } else if a.vertex > b.vertex {
+            Ordering.Greater
+        } else if a.slot < b.slot {
+            Ordering.Less
+        } else if a.slot > b.slot {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    let counts = Vec.filled<i32>(num_verts, 0i32)
+    let gather_corners = Vec.with_capacity<i32>(pairs.len())
+    for vs in pairs {
+        counts[vs.vertex.to_u64()] += 1i32
+        gather_corners.push(vs.slot)
+    }
+    let gather_offsets = Vec.with_capacity<i32>(num_verts + 1u64)
+    let running: i32 = 0i32
+    gather_offsets.push(0i32)
+    for c in counts {
+        running += c
+        gather_offsets.push(running)
+    }
+
+    RestGeometry {
+        num_edges,
+        num_hinges,
+        edges,
+        hinges,
+        bend_weight,
+        dm_inv,
+        area,
+        mass,
+        gather_offsets,
+        gather_corners,
+    }
+}
+
+pub fn next_pow2(n: u64) -> u64 {
+    if n <= 1u64 {
+        return 1u64
+    }
+    let p: u64 = 1u64
+    while p < n {
+        p = p << 1u64
+    }
+    p
+}
