@@ -1,6 +1,6 @@
 //! Scene generators, native NPZ loader with SHA-256 verification, and rest-geometry setup.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, anyhow, bail};
 use sha2::{Digest, Sha256};
+use tempfile::TempDir;
 
 use crate::npy::read_npz;
 
@@ -87,20 +88,26 @@ fn pos3(buf: &[f32], i: usize) -> [f32; 3] {
 
 /// Compute rest geometry (edges, hinges, bending weights, Dm^-1, area, mass, CSR elastic gather).
 /// Uses `density` and `bend_stiffness` (hanging cloth: `0.2, 0.001`; two-layers: `0.25, 0.0005`).
+/// When `sort_hinges` is `true` (hanging cloth), hinges follow sorted edge order; when `false`
+/// (two-layers garment), hinges preserve first-encounter insertion order matching Python's `dict`.
 pub fn compute_rest_geometry(
     rest: &[f32],
     faces: &[i32],
     density: f32,
     bend_stiffness: f32,
     check_manifold: bool,
+    sort_hinges: bool,
 ) -> Result<RestGeometry> {
     let n_vertices = rest.len() / 3;
     let n_faces = faces.len() / 3;
     let mut dm_inv = Vec::with_capacity(n_faces * 4);
     let mut area = Vec::with_capacity(n_faces);
+    let mut double_areas = Vec::with_capacity(n_faces);
     let mut mass = vec![0.0_f32; n_vertices];
 
-    let mut opposite: BTreeMap<(i32, i32), Vec<i32>> = BTreeMap::new();
+    // Preserve first-encounter insertion order matching Python dict (`adjacent.setdefault(...)`).
+    let mut edge_to_slot: HashMap<(i32, i32), usize> = HashMap::with_capacity(n_faces * 2);
+    let mut edge_entries: Vec<((i32, i32), Vec<i32>)> = Vec::with_capacity(n_faces * 2);
 
     for f in 0..n_faces {
         let i0 = faces[3 * f];
@@ -134,29 +141,54 @@ pub fn compute_rest_geometry(
         dm_inv.push(dm00 * inv_det);
 
         area.push(double_area * 0.5);
-        let m_contrib = density * double_area / 6.0;
-        mass[i0 as usize] += m_contrib;
-        mass[i1 as usize] += m_contrib;
-        mass[i2 as usize] += m_contrib;
+        double_areas.push(double_area);
 
         for (a, b, tip) in [(i0, i1, i2), (i1, i2, i0), (i2, i0, i1)] {
             let key = if a < b { (a, b) } else { (b, a) };
-            opposite.entry(key).or_default().push(tip);
+            if let Some(&slot) = edge_to_slot.get(&key) {
+                edge_entries[slot].1.push(tip);
+            } else {
+                let slot = edge_entries.len();
+                edge_to_slot.insert(key, slot);
+                edge_entries.push((key, vec![tip]));
+            }
         }
     }
 
-    if check_manifold && opposite.values().any(|tips| tips.len() > 2) {
+    // Corner-major mass accumulation matching `for corner in faces.T: np.add.at(mass, corner, ...)`.
+    for corner in 0..3 {
+        for (f, &da) in double_areas.iter().enumerate() {
+            let v = faces[3 * f + corner] as usize;
+            mass[v] += density * da / 6.0;
+        }
+    }
+
+    if check_manifold && edge_entries.iter().any(|(_, tips)| tips.len() > 2) {
         bail!("Nonmanifold garment mesh");
     }
 
-    let edges: Vec<[i32; 2]> = opposite.keys().map(|&(a, b)| [a, b]).collect();
+    let mut edges: Vec<[i32; 2]> = edge_entries.iter().map(|&((a, b), _)| [a, b]).collect();
+    edges.sort_unstable();
+
     let mut hinges = Vec::new();
     let mut bend_weights = Vec::new();
-    for (&(e0, e1), tips) in &opposite {
-        if tips.len() == 2 {
-            hinges.push([tips[0], tips[1], e0, e1]);
-            let d = sub3(pos3(rest, e1 as usize), pos3(rest, e0 as usize));
-            bend_weights.push(bend_stiffness * norm3(d));
+    if sort_hinges {
+        let mut sorted_entries = edge_entries;
+        sorted_entries.sort_unstable_by_key(|&(k, _)| k);
+        for ((e0, e1), tips) in sorted_entries {
+            if tips.len() == 2 {
+                hinges.push([tips[0], tips[1], e0, e1]);
+                let d = sub3(pos3(rest, e1 as usize), pos3(rest, e0 as usize));
+                bend_weights.push(bend_stiffness * norm3(d));
+            }
+        }
+    } else {
+        for ((e0, e1), tips) in edge_entries {
+            if tips.len() == 2 {
+                hinges.push([tips[0], tips[1], e0, e1]);
+                let d = sub3(pos3(rest, e1 as usize), pos3(rest, e0 as usize));
+                bend_weights.push(bend_stiffness * norm3(d));
+            }
         }
     }
 
@@ -191,9 +223,8 @@ pub fn build_elastic_gather_csr(
         }
     }
     for (r, h) in hinges.iter().enumerate() {
-        for c in 0..4 {
-            let v = h[c] as usize;
-            per_vertex[v].push((7 * r + 3 + c) as i32);
+        for (c, &vid) in h.iter().enumerate() {
+            per_vertex[vid as usize].push((7 * r + 3 + c) as i32);
         }
     }
     let mut offsets = Vec::with_capacity(n_vertices + 1);
@@ -237,7 +268,7 @@ pub fn hanging_cloth(size: usize) -> Result<HangingClothScene> {
     pinned[0] = 1;
     pinned[size - 1] = 1;
 
-    let geom = compute_rest_geometry(&rest, &faces, 0.2, 0.001, false)?;
+    let geom = compute_rest_geometry(&rest, &faces, 0.2, 0.001, false, true)?;
     Ok(HangingClothScene {
         grid_size: size,
         n_vertices,
@@ -305,7 +336,7 @@ impl TwoLayersSequence {
     }
 
     pub fn rest_geometry(&self) -> Result<RestGeometry> {
-        compute_rest_geometry(&self.rest, &self.faces, 0.25, 0.0005, true)
+        compute_rest_geometry(&self.rest, &self.faces, 0.25, 0.0005, true, false)
     }
 }
 
@@ -344,69 +375,68 @@ pub fn fetch_two_layers(destination: &Path) -> Result<()> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
-    let tmp_dir = parent.join(format!(".fetch-tmp-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    std::fs::create_dir_all(&tmp_dir)?;
+    let tmp_dir = TempDir::new_in(parent).context("Failed to create temporary fetch directory")?;
 
-    let res = (|| -> Result<()> {
-        let mut curl = Command::new("/usr/bin/curl")
-            .args(["-fLsS", "--connect-timeout", "30", TWO_LAYERS_URL])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("Failed to spawn /usr/bin/curl")?;
-        let curl_out = curl.stdout.take().ok_or_else(|| anyhow!("curl stdout missing"))?;
+    let mut curl = Command::new("/usr/bin/curl")
+        .args(["-fLsS", "--connect-timeout", "30", TWO_LAYERS_URL])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("Failed to spawn /usr/bin/curl")?;
+    let curl_out = curl
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("curl stdout missing"))?;
 
-        let mut unwrap = Command::new("/usr/bin/tar")
-            .args(["-xOqf", "-", "nedo-examples.zip"])
-            .stdin(Stdio::from(curl_out))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("Failed to spawn /usr/bin/tar (unwrap)")?;
-        let unwrap_out = unwrap
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow!("tar unwrap stdout missing"))?;
+    let mut unwrap = Command::new("/usr/bin/tar")
+        .args(["-xOqf", "-", "nedo-examples.zip"])
+        .stdin(Stdio::from(curl_out))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("Failed to spawn /usr/bin/tar (unwrap)")?;
+    let unwrap_out = unwrap
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("tar unwrap stdout missing"))?;
 
-        let status = Command::new("/usr/bin/tar")
-            .args([
-                "-xqf",
-                "-",
-                "-C",
-                tmp_dir.to_str().ok_or_else(|| anyhow!("Non-UTF8 temp path"))?,
-                "nedo-examples/two-layers/garment.npz",
-                "nedo-examples/two-layers/body.npz",
-            ])
-            .stdin(Stdio::from(unwrap_out))
-            .status()
-            .context("Failed to run /usr/bin/tar (extract)")?;
+    let status = Command::new("/usr/bin/tar")
+        .args([
+            "-xqf",
+            "-",
+            "-C",
+            tmp_dir
+                .path()
+                .to_str()
+                .ok_or_else(|| anyhow!("Non-UTF8 temp path"))?,
+            "nedo-examples/two-layers/garment.npz",
+            "nedo-examples/two-layers/body.npz",
+        ])
+        .stdin(Stdio::from(unwrap_out))
+        .status()
+        .context("Failed to run /usr/bin/tar (extract)")?;
 
-        let _ = unwrap.kill();
-        let _ = curl.kill();
-        let _ = unwrap.wait();
-        let _ = curl.wait();
+    let _ = unwrap.kill();
+    let _ = curl.kill();
+    let _ = unwrap.wait();
+    let _ = curl.wait();
 
-        if !status.success() {
-            bail!("Failed to extract two-layers scene from archive (tar exit {status})");
-        }
+    if !status.success() {
+        bail!("Failed to extract two-layers scene from archive (tar exit {status})");
+    }
 
-        let extracted = tmp_dir.join("nedo-examples").join("two-layers");
-        verify_two_layers_files(&extracted)?;
-        match std::fs::rename(&extracted, destination) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                if destination.exists() {
-                    verify_two_layers_files(destination)
-                } else {
-                    Err(e).context("Failed to move fetched two-layers directory")
-                }
+    let extracted = tmp_dir.path().join("nedo-examples").join("two-layers");
+    verify_two_layers_files(&extracted)?;
+    match std::fs::rename(&extracted, destination) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if destination.exists() {
+                verify_two_layers_files(destination)
+            } else {
+                Err(e).context("Failed to move fetched two-layers directory")
             }
         }
-    })();
-
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    res
+    }
 }
 
 /// Load and SHA-256-verify the two-layers scene from `dir`.

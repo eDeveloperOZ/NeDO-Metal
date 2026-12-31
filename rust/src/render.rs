@@ -4,10 +4,23 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use tempfile::TempDir;
 
 use crate::npy::read_npy;
 use crate::scene::{DT, TwoLayersSequence};
+
+/// Verify `ffmpeg` is available on `PATH` before launching long simulations or renders.
+pub fn ensure_ffmpeg_available() -> Result<()> {
+    let status = Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("ffmpeg is required for MP4 encoding but could not be executed from PATH")?;
+    ensure!(status.success(), "ffmpeg -version exited with {status}");
+    Ok(())
+}
 
 const HANGING_W: usize = 800;
 const HANGING_H: usize = 640;
@@ -144,9 +157,21 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
 
 struct FfmpegPipe {
     child: std::process::Child,
-    stdin: std::process::ChildStdin,
+    stdin: Option<std::process::ChildStdin>,
+    _tmp_dir: TempDir,
     tmp_path: std::path::PathBuf,
     final_path: std::path::PathBuf,
+    finished: bool,
+}
+
+impl Drop for FfmpegPipe {
+    fn drop(&mut self) {
+        if !self.finished {
+            drop(self.stdin.take());
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
 }
 
 impl FfmpegPipe {
@@ -160,7 +185,9 @@ impl FfmpegPipe {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let tmp_path = parent.join(format!(".render-{}.mp4", std::process::id()));
+        let tmp_dir =
+            TempDir::new_in(parent).context("Failed to create temporary render directory")?;
+        let tmp_path = tmp_dir.path().join("video.mp4");
         let mut child = Command::new("ffmpeg")
             .args([
                 "-y",
@@ -199,24 +226,31 @@ impl FfmpegPipe {
             .ok_or_else(|| anyhow!("Failed to open ffmpeg stdin"))?;
         Ok(Self {
             child,
-            stdin,
+            stdin: Some(stdin),
+            _tmp_dir: tmp_dir,
             tmp_path,
             final_path: output.to_path_buf(),
+            finished: false,
         })
     }
 
     fn write_frame(&mut self, rgb: &[u8]) -> Result<()> {
-        self.stdin
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| anyhow!("ffmpeg stdin already closed"))?;
+        stdin
             .write_all(rgb)
             .context("Failed writing frame to ffmpeg stdin")
     }
 
     fn finish(mut self) -> Result<()> {
-        self.stdin.flush()?;
-        drop(self.stdin);
+        if let Some(mut stdin) = self.stdin.take() {
+            stdin.flush()?;
+        }
         let status = self.child.wait()?;
+        self.finished = true;
         if !status.success() {
-            let _ = std::fs::remove_file(&self.tmp_path);
             bail!("ffmpeg exited with status {status}");
         }
         std::fs::rename(&self.tmp_path, &self.final_path).with_context(|| {
@@ -324,6 +358,28 @@ pub fn render_hanging_cloth(
     pins: &[u8],
     output: &Path,
 ) -> Result<()> {
+    ensure!(!frames.is_empty(), "Cannot render empty hanging-cloth rollout");
+    let first_len = frames[0].len();
+    ensure!(
+        first_len > 0 && first_len.is_multiple_of(3),
+        "Invalid vertex buffer length {first_len} (must be positive multiple of 3)"
+    );
+    let n_verts = first_len / 3;
+    ensure!(
+        frames.iter().all(|f| f.len() == first_len),
+        "Inconsistent frame lengths in hanging-cloth rollout"
+    );
+    ensure!(faces.len().is_multiple_of(3), "Invalid face index array length {}", faces.len());
+    ensure!(
+        faces.iter().all(|&idx| idx >= 0 && (idx as usize) < n_verts),
+        "Out-of-bounds vertex index in hanging-cloth faces"
+    );
+    ensure!(
+        pins.len() == n_verts,
+        "Pinned mask length {} != vertex count {n_verts}",
+        pins.len()
+    );
+
     let view = normalize3([0.84, 0.58, 1.5]);
     let right = normalize3(cross3([0.0, 1.0, 0.0], view));
     let up = cross3(view, right);
@@ -367,6 +423,7 @@ pub fn render_hanging_cloth(
     }
 
     let n_verts = frames[0].len() / 3;
+    let _ = n_verts;
     let count = (((frames.len().saturating_sub(1)) as f64) * DT * (FPS as f64))
         .round()
         .max(1.0) as usize;
@@ -434,6 +491,7 @@ pub fn render_hanging_cloth(
     pipe.finish()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_two_layers_view(
     vertices: &[f32],
     faces: &[i32],
@@ -523,9 +581,22 @@ pub fn render_two_layers(
 ) -> Result<()> {
     let (pos_shape, positions) = read_npy(&rollout_dir.join("positions.npy"))?.into_f32()?;
     let (_, steps) = read_npy(&rollout_dir.join("steps.npy"))?.into_i64()?;
-    if pos_shape.len() != 3 || pos_shape[0] != steps.len() || pos_shape[1] != scene.n_vertices {
-        bail!("Incompatible positions.npy shape {pos_shape:?} for steps len {}", steps.len());
+    ensure!(!steps.is_empty(), "Empty steps.npy in {}", rollout_dir.display());
+    if pos_shape.len() != 3
+        || pos_shape[0] != steps.len()
+        || pos_shape[1] != scene.n_vertices
+        || pos_shape[2] != 3
+    {
+        bail!(
+            "Incompatible positions.npy shape {pos_shape:?} for steps len {} and {} vertices",
+            steps.len(),
+            scene.n_vertices
+        );
     }
+    ensure!(
+        steps.iter().all(|&s| s >= 0),
+        "Negative step index in steps.npy"
+    );
 
     let body_count = scene.n_body_vertices as i32;
     let mut combined_faces = Vec::with_capacity((scene.n_body_faces + scene.n_faces) * 3);

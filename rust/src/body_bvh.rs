@@ -550,6 +550,7 @@ impl MovingBodyBvh {
 
 /// Assemble moving-body contact plane `(closest, motion, face, normal)` matching `geometry.py::contact_plane`.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub fn contact_plane(
     point: [f32; 3],
     current: &[f32],

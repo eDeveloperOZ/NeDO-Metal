@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::time::Instant;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use bytemuck::{Pod, Zeroable};
 use serde::Serialize;
 
@@ -86,6 +86,13 @@ impl MetalPairs {
         let n_queries = if vt { n_verts } else { n_prims };
         let leaves = n_prims.next_power_of_two().max(1);
         let cap = 32usize;
+        ensure!(
+            n_verts <= (i32::MAX as usize) / 3
+                && n_prims <= (i32::MAX as usize) / k_arity.max(1)
+                && leaves.checked_mul(6).is_some_and(|v| v <= i32::MAX as usize)
+                && cap.checked_mul(n_queries).is_some_and(|v| v <= i32::MAX as usize),
+            "Contact search dimensions (n_queries={n_queries}, n_prims={n_prims}, leaves={leaves}) exceed 32-bit shader indexing limits"
+        );
 
         // Compute primitive centers for Morton ordering.
         let mut centers = Vec::with_capacity(n_prims * 3);
@@ -134,7 +141,7 @@ impl MetalPairs {
         })
     }
 
-    pub fn encode_build_and_query(&self, batch: &CommandBatch, x: &Buffer<f32>, radius: f32) {
+    pub fn encode_build_and_query(&self, batch: &mut CommandBatch, x: &Buffer<f32>, radius: f32) {
         let lp = BvhLeafParams {
             n_prims: self.n_prims as u32,
             leaves: self.leaves as u32,
@@ -163,7 +170,7 @@ impl MetalPairs {
         self.encode_query_only(batch, x, radius);
     }
 
-    fn encode_query_only(&self, batch: &CommandBatch, x: &Buffer<f32>, radius: f32) {
+    fn encode_query_only(&self, batch: &mut CommandBatch, x: &Buffer<f32>, radius: f32) {
         let qp = PairQueryParams {
             n_queries: self.n_queries as u32,
             n_prims: self.n_prims as u32,
@@ -186,7 +193,7 @@ impl MetalPairs {
         batch.dispatch_1d(self.n_queries, 64);
     }
 
-    fn encode_pack(&self, batch: &CommandBatch) {
+    fn encode_pack(&self, batch: &mut CommandBatch) {
         let nq = self.n_queries as u32;
         batch.set_pipeline(&self.p_pack);
         batch.set_buffer(0, &self.counts);
@@ -234,8 +241,19 @@ impl MetalPairs {
                 }
                 return Ok(total);
             }
-            self.cap = max_c.next_power_of_two();
-            self.hits = gpu.alloc_zeroed(self.cap * self.n_queries)?;
+            let new_cap = max_c
+                .checked_next_power_of_two()
+                .ok_or_else(|| anyhow::anyhow!("Pair capacity overflow (max_c={max_c})"))?;
+            let new_hits_len = new_cap
+                .checked_mul(self.n_queries)
+                .ok_or_else(|| anyhow::anyhow!("Pair hits buffer size overflow"))?;
+            ensure!(
+                new_hits_len <= i32::MAX as usize,
+                "Pair hits buffer length {new_hits_len} exceeds 32-bit shader indexing limit"
+            );
+            let new_hits = gpu.alloc_zeroed(new_hits_len)?;
+            self.hits = new_hits;
+            self.cap = new_cap;
             submit_sync(gpu, |batch| {
                 self.encode_query_only(batch, x, radius);
                 Ok(())
@@ -287,12 +305,34 @@ impl MetalPairs {
                 return Ok((vt_tot, ee_tot));
             }
             if vt_retry {
-                vt.cap = vt_max.next_power_of_two();
-                vt.hits = gpu.alloc_zeroed(vt.cap * vt.n_queries)?;
+                let new_cap = vt_max
+                    .checked_next_power_of_two()
+                    .ok_or_else(|| anyhow::anyhow!("VT pair capacity overflow"))?;
+                let new_len = new_cap
+                    .checked_mul(vt.n_queries)
+                    .ok_or_else(|| anyhow::anyhow!("VT hits buffer size overflow"))?;
+                ensure!(
+                    new_len <= i32::MAX as usize,
+                    "VT hits buffer length {new_len} exceeds 32-bit shader indexing limit"
+                );
+                let new_hits = gpu.alloc_zeroed(new_len)?;
+                vt.hits = new_hits;
+                vt.cap = new_cap;
             }
             if ee_retry {
-                ee.cap = ee_max.next_power_of_two();
-                ee.hits = gpu.alloc_zeroed(ee.cap * ee.n_queries)?;
+                let new_cap = ee_max
+                    .checked_next_power_of_two()
+                    .ok_or_else(|| anyhow::anyhow!("EE pair capacity overflow"))?;
+                let new_len = new_cap
+                    .checked_mul(ee.n_queries)
+                    .ok_or_else(|| anyhow::anyhow!("EE hits buffer size overflow"))?;
+                ensure!(
+                    new_len <= i32::MAX as usize,
+                    "EE hits buffer length {new_len} exceeds 32-bit shader indexing limit"
+                );
+                let new_hits = gpu.alloc_zeroed(new_len)?;
+                ee.hits = new_hits;
+                ee.cap = new_cap;
             }
             submit_sync(gpu, |batch| {
                 if vt_retry {
@@ -373,10 +413,29 @@ impl DeviceForces {
     }
 
     pub fn ensure_pair_capacity(&mut self, gpu: &GpuDevice, total_pairs: usize) -> Result<()> {
-        if total_pairs * 4 > self.links.capacity() {
-            let new_rows = total_pairs.next_power_of_two().max(4096);
-            self.links = gpu.alloc_zeroed(new_rows * 4)?;
-            self.term = gpu.alloc_zeroed(new_rows * 7)?;
+        let needed_links = total_pairs
+            .checked_mul(4)
+            .ok_or_else(|| anyhow::anyhow!("Contact pair count overflow ({total_pairs})"))?;
+        if needed_links > self.links.capacity() {
+            let new_rows = total_pairs
+                .checked_next_power_of_two()
+                .ok_or_else(|| anyhow::anyhow!("Contact pair capacity overflow ({total_pairs})"))?
+                .max(4096);
+            let links_len = new_rows
+                .checked_mul(4)
+                .ok_or_else(|| anyhow::anyhow!("Contact links buffer overflow"))?;
+            let term_len = new_rows
+                .checked_mul(7)
+                .ok_or_else(|| anyhow::anyhow!("Contact term buffer overflow"))?;
+            ensure!(
+                term_len <= i32::MAX as usize,
+                "Contact term buffer length {term_len} exceeds 32-bit shader indexing limit"
+            );
+            // Allocate both replacement buffers before swapping so capacity stays atomic on error.
+            let new_links = gpu.alloc_zeroed(links_len)?;
+            let new_term = gpu.alloc_zeroed(term_len)?;
+            self.links = new_links;
+            self.term = new_term;
         }
         Ok(())
     }
@@ -384,7 +443,7 @@ impl DeviceForces {
     #[allow(clippy::too_many_arguments)]
     pub fn encode_evaluate(
         &self,
-        batch: &CommandBatch,
+        batch: &mut CommandBatch,
         x: &Buffer<f32>,
         inertial: &Buffer<f32>,
         prev: &Buffer<f32>,
@@ -516,7 +575,14 @@ impl ResidentDat {
         n_edges: usize,
     ) -> Result<Self> {
         gpu.compile_library("resident_dat", RESIDENT_DAT_SHADER)?;
-        let box_count = n_vertices + n_faces + n_edges;
+        let box_count = n_vertices
+            .checked_add(n_faces)
+            .and_then(|v| v.checked_add(n_edges))
+            .ok_or_else(|| anyhow::anyhow!("DAT box count overflow"))?;
+        ensure!(
+            box_count.checked_mul(6).is_some_and(|v| v <= i32::MAX as usize),
+            "DAT box buffer ({box_count} boxes) exceeds 32-bit shader indexing limit"
+        );
         Ok(Self {
             n_vertices,
             n_faces,
@@ -533,7 +599,7 @@ impl ResidentDat {
         })
     }
 
-    pub fn encode_add(&self, batch: &CommandBatch, a: &Buffer<f32>, b: &Buffer<f32>, out: &Buffer<f32>) {
+    pub fn encode_add(&self, batch: &mut CommandBatch, a: &Buffer<f32>, b: &Buffer<f32>, out: &Buffer<f32>) {
         let count = (self.n_vertices * 3) as u32;
         batch.set_pipeline(&self.p_add);
         batch.set_buffer(0, a);
@@ -543,7 +609,7 @@ impl ResidentDat {
         batch.dispatch_1d(self.n_vertices * 3, 128);
     }
 
-    pub fn encode_sub(&self, batch: &CommandBatch, a: &Buffer<f32>, b: &Buffer<f32>, out: &Buffer<f32>) {
+    pub fn encode_sub(&self, batch: &mut CommandBatch, a: &Buffer<f32>, b: &Buffer<f32>, out: &Buffer<f32>) {
         let count = (self.n_vertices * 3) as u32;
         batch.set_pipeline(&self.p_sub);
         batch.set_buffer(0, a);
@@ -556,7 +622,7 @@ impl ResidentDat {
     #[allow(clippy::too_many_arguments)]
     pub fn encode_project(
         &self,
-        batch: &CommandBatch,
+        batch: &mut CommandBatch,
         current: &Buffer<f32>,
         proposed: &Buffer<f32>,
         reference: &Buffer<f32>,
@@ -922,6 +988,8 @@ struct ProgressReport {
 
 /// Run the full (or prefix) Two-layers rollout and save compatible `positions.npy`,
 /// `steps.npy`, `progress.json`, and `result.json` into `output_dir` (if `Some`).
+/// Rejects an existing `output_dir` unless `overwrite` is `true` (matching Python's `exist_ok=False`).
+#[allow(clippy::too_many_arguments)]
 pub fn run_two_layers(
     gpu: &mut GpuDevice,
     scene: &TwoLayersSequence,
@@ -930,11 +998,30 @@ pub fn run_two_layers(
     iterations: usize,
     steps: Option<usize>,
     verbose: bool,
+    overwrite: bool,
 ) -> Result<TwoLayersReport> {
     let total = scene.total_steps();
     let steps = steps.unwrap_or(total);
     if steps < 1 || steps > total || (iterations != 5 && iterations != 20) {
         bail!("Use 1 <= steps <= {total} and iterations in {{5, 20}}");
+    }
+
+    if let Some(dir) = output_dir {
+        if dir.exists() {
+            if !overwrite {
+                bail!(
+                    "Rollout directory '{}' already exists (pass --overwrite to reuse)",
+                    dir.display()
+                );
+            }
+        } else {
+            if let Some(parent) = dir.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::create_dir(dir)?;
+        }
     }
 
     let mut solver = TwoLayersSolver::new(gpu, scene, weights)?;
@@ -949,7 +1036,6 @@ pub fn run_two_layers(
     }
 
     let mut writer = if let Some(dir) = output_dir {
-        std::fs::create_dir_all(dir)?;
         write_npy(&dir.join("steps.npy"), "<i8", &[saved_steps.len()], &saved_steps)?;
         let mut w = StreamingNpyWriter::create(
             &dir.join("positions.npy"),
@@ -1033,10 +1119,9 @@ pub fn run_two_layers(
     };
 
     if let Some(dir) = output_dir {
-        std::fs::write(
-            dir.join("result.json"),
-            format!("{}\n", serde_json::to_string_pretty(&report)?),
-        )?;
+        let tmp = dir.join("result.tmp");
+        std::fs::write(&tmp, format!("{}\n", serde_json::to_string_pretty(&report)?))?;
+        std::fs::rename(&tmp, dir.join("result.json"))?;
     }
 
     Ok(report)

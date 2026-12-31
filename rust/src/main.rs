@@ -3,18 +3,17 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use serde::Serialize;
+use tempfile::TempDir;
 
 use nedo_metal_rs::gpu::GpuDevice;
 use nedo_metal_rs::hanging_cloth::{
     HangingClothMetrics, simulate_hanging_cloth, validate_hanging_rollout,
 };
-use nedo_metal_rs::render::{render_hanging_cloth, render_two_layers};
-use nedo_metal_rs::scene::{
-    DT, fetch_two_layers, hanging_cloth, load_two_layers_sequence,
-};
+use nedo_metal_rs::render::{ensure_ffmpeg_available, render_hanging_cloth, render_two_layers};
+use nedo_metal_rs::scene::{DT, fetch_two_layers, hanging_cloth, load_two_layers_sequence};
 use nedo_metal_rs::two_layers::{capture_first_step_network_inputs, run_two_layers};
 use nedo_metal_rs::weights::{CheckpointWeights, default_checkpoint_path};
 
@@ -61,12 +60,15 @@ enum DemoScene {
         data: PathBuf,
         #[arg(long, default_value = "outputs/two-layers.mp4")]
         output: PathBuf,
-        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(usize))]
+        #[arg(long, default_value_t = 5)]
         iterations: usize,
         #[arg(long)]
         steps: Option<usize>,
         #[arg(long)]
         rollout_dir: Option<PathBuf>,
+        /// Allow reusing an existing --rollout-dir instead of failing.
+        #[arg(long, default_value_t = false)]
+        overwrite: bool,
     },
 }
 
@@ -109,8 +111,71 @@ struct NetworkBenchOutput {
     max_ms_per_five_calls: f64,
 }
 
+fn validate_cli_args(cli: &Cli) -> Result<()> {
+    match &cli.command {
+        Commands::Demo { scene } => match scene {
+            DemoScene::HangingCloth {
+                grid_size,
+                steps,
+                iterations,
+                ..
+            } => {
+                ensure!(*grid_size >= 2, "--grid-size must be >= 2");
+                ensure!(*steps >= 1, "--steps must be >= 1");
+                ensure!(*iterations >= 1, "--iterations must be >= 1");
+                ensure_ffmpeg_available()?;
+            }
+            DemoScene::TwoLayers {
+                iterations,
+                steps,
+                rollout_dir,
+                overwrite,
+                ..
+            } => {
+                ensure!(
+                    *iterations == 5 || *iterations == 20,
+                    "--iterations must be 5 or 20 (got {iterations})"
+                );
+                if let Some(s) = steps {
+                    ensure!(*s >= 1, "--steps must be >= 1");
+                }
+                if let Some(rd) = rollout_dir
+                    && rd.exists()
+                    && !*overwrite
+                {
+                    bail!(
+                        "--rollout-dir '{}' already exists (pass --overwrite to reuse)",
+                        rd.display()
+                    );
+                }
+                ensure_ffmpeg_available()?;
+            }
+        },
+        Commands::Bench { target } => match target {
+            BenchTarget::Network { runs, .. } => {
+                ensure!(*runs >= 1, "--runs must be >= 1");
+            }
+            BenchTarget::TwoLayers {
+                steps, iterations, ..
+            } => {
+                ensure!(
+                    *iterations == 5 || *iterations == 20,
+                    "--iterations must be 5 or 20 (got {iterations})"
+                );
+                if let Some(s) = steps {
+                    ensure!(*s >= 1, "--steps must be >= 1");
+                }
+            }
+        },
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    // Validate CLI flags and external tools (ffmpeg) before downloading data or touching GPU.
+    validate_cli_args(&cli)?;
+
     let ckpt_path = default_checkpoint_path()?;
     let weights = CheckpointWeights::load(&ckpt_path)?;
     let mut gpu = GpuDevice::new()?;
@@ -153,6 +218,7 @@ fn main() -> Result<()> {
                 iterations,
                 steps,
                 rollout_dir,
+                overwrite,
             } => {
                 fetch_two_layers(&data)?;
                 let scene = load_two_layers_sequence(&data)?;
@@ -162,43 +228,43 @@ fn main() -> Result<()> {
                     std::fs::create_dir_all(parent)?;
                 }
 
-                let (dir, cleanup) = if let Some(rd) = rollout_dir {
-                    (rd, false)
+                // RAII temporary directory when --rollout-dir is not explicitly requested.
+                let temp_holder: Option<TempDir>;
+                let (dir, dir_overwrite) = if let Some(rd) = rollout_dir {
+                    temp_holder = None;
+                    (rd, overwrite)
                 } else {
                     let parent = output
                         .parent()
                         .filter(|p| !p.as_os_str().is_empty())
                         .unwrap_or_else(|| std::path::Path::new("."));
-                    let tmp = parent.join(format!(".rollout-tmp-{}", std::process::id()));
-                    let _ = std::fs::remove_dir_all(&tmp);
-                    (tmp, true)
+                    let tmp = TempDir::new_in(parent)
+                        .context("Failed to create temporary rollout directory")?;
+                    let path = tmp.path().join("rollout");
+                    temp_holder = Some(tmp);
+                    (path, false)
                 };
 
-                let res = (|| -> Result<()> {
-                    let report = run_two_layers(
-                        &mut gpu,
-                        &scene,
-                        &weights,
-                        Some(&dir),
-                        iterations,
-                        steps,
-                        true,
-                    )?;
-                    render_two_layers(&scene, &dir, &output)?;
-                    println!("{}", serde_json::to_string_pretty(&report)?);
-                    println!("{}", output.display());
-                    Ok(())
-                })();
+                let report = run_two_layers(
+                    &mut gpu,
+                    &scene,
+                    &weights,
+                    Some(&dir),
+                    iterations,
+                    steps,
+                    true,
+                    dir_overwrite,
+                )?;
+                render_two_layers(&scene, &dir, &output)?;
+                // Only drop temporary rollout after render succeeds.
+                drop(temp_holder);
 
-                if cleanup {
-                    let _ = std::fs::remove_dir_all(&dir);
-                }
-                res?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                println!("{}", output.display());
             }
         },
         Commands::Bench { target } => match target {
             BenchTarget::Network { data, runs } => {
-                anyhow::ensure!(runs >= 1, "--runs must be >= 1");
                 fetch_two_layers(&data)?;
                 let scene = load_two_layers_sequence(&data)?;
                 let (net, graph, pinned, samples) =
@@ -266,8 +332,9 @@ fn main() -> Result<()> {
             } => {
                 fetch_two_layers(&data)?;
                 let scene = load_two_layers_sequence(&data)?;
-                let report =
-                    run_two_layers(&mut gpu, &scene, &weights, None, iterations, steps, false)?;
+                let report = run_two_layers(
+                    &mut gpu, &scene, &weights, None, iterations, steps, false, false,
+                )?;
                 println!("{}", serde_json::to_string_pretty(&report)?);
             }
         },

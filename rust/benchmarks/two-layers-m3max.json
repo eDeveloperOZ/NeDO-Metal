@@ -1,0 +1,53 @@
+{
+  "result": {
+    "scene": "two-layers",
+    "backend": "rust-metal",
+    "device": "Apple M3 Max",
+    "vertices": 23059,
+    "triangles": 45411,
+    "body_triangles": 13776,
+    "iterations": 5,
+    "steps": 4040,
+    "dt": 0.0033333333333333335,
+    "query_radius_m": 0.007,
+    "simulation_seconds": 67.89531991299994,
+    "effective_fps": 11.900672992414783,
+    "contact_refreshes": 10034,
+    "frame_stride": 10,
+    "first_step_seconds": 0.058715208,
+    "mean_ms_per_step_overall": 16.805772255693055,
+    "mean_ms_per_step_steady_state": 16.79539606461994
+  },
+  "positions_sha256": "bf9875fe617d6fc24a667d4aea5f0f97b2e8a2f6f71a38debb7f82fec3ce2e12",
+  "cgal_audit": {
+    "frames": 405,
+    "frame_rate_hz": 30,
+    "categories": [
+      "self",
+      "layer",
+      "body"
+    ],
+    "mean_pairs_per_frame": [
+      0.0,
+      0.0,
+      0.7580246913580246
+    ],
+    "max_pairs_per_frame": [
+      0,
+      0,
+      43
+    ],
+    "frames_with_pairs": [
+      0,
+      0,
+      20
+    ]
+  },
+  "video": {
+    "codec": "h264",
+    "width": 1280,
+    "height": 720,
+    "fps": 30,
+    "frames": 404
+  }
+}

@@ -3,7 +3,7 @@
 //! - `GarmentNetwork`: FP16 hidden layers & direction head (FP32 GEMM accumulation) +
 //!   FP32 physical state, global pooling, and scale controller for two-layers garment.
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use half::f16;
 
@@ -15,7 +15,7 @@ pub const NETWORK_FP16_SHADER: &str = include_str!("../shaders/network_fp16.meta
 
 pub const WIDTH: usize = 96;
 pub const MLP_WIDTH: usize = 384;
-pub const INIT_LOG_SCALE: f32 = -9.210340371976182; // ln(1e-4)
+pub const INIT_LOG_SCALE: f32 = -9.210_340_5; // ln(1e-4)
 
 /// Build padded incoming neighbor indices and per-vertex degree in exact upstream order,
 /// including each self-loop at the end of its row.
@@ -197,8 +197,12 @@ pub struct Fp32Network {
 
 impl Fp32Network {
     pub fn new(gpu: &mut GpuDevice, weights: &CheckpointWeights, n_vertices: usize) -> Result<Self> {
+        ensure!(
+            n_vertices > 0 && n_vertices.checked_mul(MLP_WIDTH).is_some_and(|v| v <= i32::MAX as usize),
+            "Vertex count {n_vertices} exceeds 32-bit shader indexing limits"
+        );
         gpu.compile_library("network_fp32", NETWORK_FP32_SHADER)?;
-        let rms_groups = ((n_vertices + 255) / 256).clamp(1, 256);
+        let rms_groups = n_vertices.div_ceil(256).clamp(1, 256);
 
         Ok(Self {
             n_vertices,
@@ -257,7 +261,7 @@ impl Fp32Network {
     #[allow(clippy::too_many_arguments)]
     pub fn encode_forward(
         &self,
-        batch: &CommandBatch,
+        batch: &mut CommandBatch,
         gradient: &Buffer<f32>,
         prev_grad: &Buffer<f32>,
         prev_update: &Buffer<f32>,
@@ -479,7 +483,7 @@ impl Fp32Network {
     #[allow(clippy::too_many_arguments)]
     fn encode_linear(
         &self,
-        batch: &CommandBatch,
+        batch: &mut CommandBatch,
         x: &Buffer<f32>,
         w: &Buffer<f32>,
         b: &Buffer<f32>,
@@ -606,9 +610,13 @@ pub struct GarmentNetwork {
 
 impl GarmentNetwork {
     pub fn new(gpu: &mut GpuDevice, weights: &CheckpointWeights, n_vertices: usize) -> Result<Self> {
+        ensure!(
+            n_vertices > 0 && n_vertices.checked_mul(MLP_WIDTH).is_some_and(|v| v <= i32::MAX as usize),
+            "Vertex count {n_vertices} exceeds 32-bit shader indexing limits"
+        );
         gpu.compile_library("network_fp32", NETWORK_FP32_SHADER)?;
         gpu.compile_library("network_fp16", NETWORK_FP16_SHADER)?;
-        let rms_groups = ((n_vertices + 255) / 256).clamp(1, 256);
+        let rms_groups = n_vertices.div_ceil(256).clamp(1, 256);
 
         Ok(Self {
             n_vertices,
@@ -692,7 +700,7 @@ impl GarmentNetwork {
     #[allow(clippy::too_many_arguments)]
     fn encode_gemm(
         &self,
-        batch: &CommandBatch,
+        batch: &mut CommandBatch,
         a: &Buffer<f16>,
         b: &Buffer<f16>,
         bias: &Buffer<f16>,
@@ -721,7 +729,7 @@ impl GarmentNetwork {
     #[allow(clippy::too_many_arguments)]
     fn encode_norm(
         &self,
-        batch: &CommandBatch,
+        batch: &mut CommandBatch,
         x: &Buffer<f16>,
         skip: &Buffer<f16>,
         weight: &Buffer<f16>,
@@ -752,7 +760,7 @@ impl GarmentNetwork {
     #[allow(clippy::too_many_arguments)]
     pub fn encode_forward(
         &self,
-        batch: &CommandBatch,
+        batch: &mut CommandBatch,
         gradient: &Buffer<f32>,
         prev_grad: &Buffer<f32>,
         prev_update: &Buffer<f32>,

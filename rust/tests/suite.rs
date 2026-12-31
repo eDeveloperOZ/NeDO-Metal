@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use tempfile::TempDir;
+
 use nedo_metal_rs::body_bvh::{BODY_QUERY_SHADER, MovingBodyBvh, contact_plane};
 use nedo_metal_rs::gpu::{GpuDevice, submit_sync};
 use nedo_metal_rs::hanging_cloth::{
@@ -11,7 +13,7 @@ use nedo_metal_rs::hanging_cloth::{
 use nedo_metal_rs::network::{
     Fp32Network, GarmentNetwork, GpuGraph, GpuHistory, NETWORK_FP16_SHADER, NETWORK_FP32_SHADER,
 };
-use nedo_metal_rs::npy::{read_npy, write_npy};
+use nedo_metal_rs::npy::{StreamingNpyWriter, read_npy, write_npy};
 use nedo_metal_rs::render::{render_hanging_cloth, render_two_layers};
 use nedo_metal_rs::scene::{compute_rest_geometry, hanging_cloth, load_two_layers_sequence};
 use nedo_metal_rs::two_layers::{
@@ -382,7 +384,7 @@ fn test_resident_dat_preserves_layer_order_and_trust_budget() {
         rest.extend_from_slice(&[c[0], c[1] + 0.001, c[2]]);
     }
     let faces = vec![0i32, 2, 1, 1, 2, 3, 4, 6, 5, 5, 6, 7];
-    let geom = compute_rest_geometry(&rest, &faces, 0.25, 0.0005, true).unwrap();
+    let geom = compute_rest_geometry(&rest, &faces, 0.25, 0.0005, true, false).unwrap();
     let edges_flat: Vec<i32> = geom.edges.iter().flat_map(|e| e.iter().copied()).collect();
 
     let mut vt = MetalPairs::new(&mut gpu, &faces, 3, &rest, true).unwrap();
@@ -477,14 +479,30 @@ fn test_force_culling_guard_and_npy_roundtrip() {
     .unwrap();
     assert_eq!(keep.as_slice(), &[0u8, 1u8]);
 
-    // NPY write/read roundtrip
-    let tmp = std::env::temp_dir().join("nedo_rs_roundtrip.npy");
+    // NPY write/read roundtrip & StreamingNpyWriter preallocation check
+    let tmp_dir = TempDir::new().unwrap();
+    let tmp = tmp_dir.path().join("roundtrip.npy");
     let data = vec![1.0_f32, -2.5, 3.25, 4.0, 5.0, 6.0];
     write_npy(&tmp, "<f4", &[2, 3], &data).unwrap();
     let (shape, back) = read_npy(&tmp).unwrap().into_f32().unwrap();
     assert_eq!(shape, vec![2, 3]);
     assert_eq!(back, data);
-    let _ = std::fs::remove_file(&tmp);
+
+    // Preallocated StreamingNpyWriter remains loadable even after writing only 1 of 3 frames!
+    let prealloc_path = tmp_dir.path().join("prealloc.npy");
+    {
+        let mut w = StreamingNpyWriter::create(&prealloc_path, "<f4", &[3, 2, 3]).unwrap();
+        w.write_frame(&data).unwrap();
+        w.flush().unwrap();
+    }
+    let (pshape, pvals) = read_npy(&prealloc_path).unwrap().into_f32().unwrap();
+    assert_eq!(pshape, vec![3, 2, 3]);
+    assert_eq!(&pvals[..6], data.as_slice());
+    assert!(pvals[6..].iter().all(|&v| v == 0.0));
+
+    // Verify early error inside submit_sync cleanly ends Metal encoding without aborting.
+    let err_res = submit_sync(&gpu, |_batch| anyhow::bail!("intentional error"));
+    assert!(err_res.is_err());
 }
 
 #[test]
@@ -579,7 +597,7 @@ fn test_device_forces_18_overlapping_contacts_finite_and_ordered() {
         faces.extend_from_slice(&[base, base + 2, base + 3, base + 3, base + 1, base]);
     }
     let n_verts = rest.len() / 3;
-    let geom = compute_rest_geometry(&rest, &faces, 0.25, 0.0005, true).unwrap();
+    let geom = compute_rest_geometry(&rest, &faces, 0.25, 0.0005, true, false).unwrap();
     let mut x = rest.clone();
     x[3] += 0.0004;
     x[4] += 0.0003;
@@ -665,25 +683,36 @@ fn test_two_layers_30_step_end_to_end_smoke_and_mp4() {
         PathBuf::from("outputs/nedo-examples/two-layers"),
     ];
     let Some(data_dir) = data_candidates.into_iter().find(|p| p.join("garment.npz").is_file()) else {
-        eprintln!("Skipping two-layers smoke test (dataset not cached under outputs/nedo-examples/two-layers)");
-        return;
+        if std::env::var_os("NEDO_ALLOW_MISSING_DATASET").is_some() {
+            eprintln!("Skipping two-layers smoke test (NEDO_ALLOW_MISSING_DATASET set)");
+            return;
+        }
+        panic!(
+            "Two-layers dataset missing under outputs/nedo-examples/two-layers \
+             (fetch it first or set NEDO_ALLOW_MISSING_DATASET=1 to skip)"
+        );
     };
 
     let scene = load_two_layers_sequence(&data_dir).unwrap();
     let weights = CheckpointWeights::load(&default_checkpoint_path().unwrap()).unwrap();
     let mut gpu = GpuDevice::new().unwrap();
 
-    let tmp_root = std::env::temp_dir().join(format!("nedo_rs_smoke_30_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_root);
-    let rollout_dir = tmp_root.join("rollout");
-    let mp4_path = tmp_root.join("smoke.mp4");
+    let tmp_root = TempDir::new().unwrap();
+    let rollout_dir = tmp_root.path().join("rollout");
+    let mp4_path = tmp_root.path().join("smoke.mp4");
 
-    let report = run_two_layers(&mut gpu, &scene, &weights, Some(&rollout_dir), 5, Some(30), false).unwrap();
+    let report =
+        run_two_layers(&mut gpu, &scene, &weights, Some(&rollout_dir), 5, Some(30), false, false)
+            .unwrap();
     assert_eq!(report.steps, 30);
     assert_eq!(report.vertices, 23_059);
     assert_eq!(report.triangles, 45_411);
     assert_eq!(report.body_triangles, 13_776);
     assert!(report.simulation_seconds > 0.0 && report.effective_fps > 0.0);
+
+    // Reject reusing an existing rollout directory unless overwrite=true.
+    let dup = run_two_layers(&mut gpu, &scene, &weights, Some(&rollout_dir), 5, Some(1), false, false);
+    assert!(dup.is_err(), "expected run_two_layers to reject existing rollout dir");
 
     // Verify compatible output artifacts: positions.npy, steps.npy, progress.json, result.json.
     let (pos_shape, pos_data) = read_npy(&rollout_dir.join("positions.npy")).unwrap().into_f32().unwrap();
@@ -699,6 +728,4 @@ fn test_two_layers_30_step_end_to_end_smoke_and_mp4() {
     render_two_layers(&scene, &rollout_dir, &mp4_path).unwrap();
     let meta = std::fs::metadata(&mp4_path).unwrap();
     assert!(meta.len() > 10_000, "rendered two-layers MP4 too small: {} bytes", meta.len());
-
-    let _ = std::fs::remove_dir_all(&tmp_root);
 }

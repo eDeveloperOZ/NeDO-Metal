@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -91,7 +91,7 @@ impl NpyArray {
 
 fn bytes_to_vec<T: Pod>(raw: &[u8]) -> Result<Vec<T>> {
     let elem = std::mem::size_of::<T>();
-    if raw.len() % elem != 0 {
+    if !raw.len().is_multiple_of(elem) {
         bail!("Byte buffer length {} is not a multiple of {elem}", raw.len());
     }
     let count = raw.len() / elem;
@@ -297,9 +297,21 @@ impl StreamingNpyWriter {
         {
             std::fs::create_dir_all(parent)?;
         }
+        let elem_size = descr_elem_size(descr)?;
+        let data_bytes = shape
+            .iter()
+            .try_fold(elem_size, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| anyhow!("StreamingNpyWriter shape overflow: {shape:?}"))?;
+        let header = build_npy_header(descr, shape);
+        let total_bytes = (header.len() as u64)
+            .checked_add(data_bytes as u64)
+            .ok_or_else(|| anyhow!("StreamingNpyWriter file size overflow"))?;
+
         let mut file =
             File::create(path).with_context(|| format!("Failed to create {}", path.display()))?;
-        let header = build_npy_header(descr, shape);
+        // Preallocate final size so partially written rollouts remain valid, loadable NPY files.
+        file.set_len(total_bytes)?;
+        file.seek(SeekFrom::Start(0))?;
         file.write_all(&header)?;
         Ok(Self { file })
     }

@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use bytemuck::{Pod, Zeroable};
 use serde::Serialize;
 
@@ -81,6 +81,11 @@ impl GpuElastic {
         let n_faces = faces.len() / 3;
         let n_hinges = hinges.len();
         let rows = n_faces.max(n_hinges);
+        ensure!(
+            n_vertices <= (i32::MAX as usize) / 3
+                && rows.checked_mul(21).is_some_and(|v| v <= i32::MAX as usize),
+            "Mesh size (n_vertices={n_vertices}, rows={rows}) exceeds 32-bit shader indexing limits"
+        );
         let hinges_flat: Vec<i32> = hinges.iter().flat_map(|h| h.iter().copied()).collect();
         Ok(Self {
             n_vertices,
@@ -105,7 +110,7 @@ impl GpuElastic {
 
     pub fn encode_add(
         &self,
-        batch: &CommandBatch,
+        batch: &mut CommandBatch,
         x: &Buffer<f32>,
         base: &Buffer<f32>,
         gradient_out: &Buffer<f32>,

@@ -1,13 +1,24 @@
 //! Safe Metal GPU abstraction isolating all Objective-C / Metal FFI `unsafe` code.
+//!
+//! # Soundness Model
+//! - All GPU work executes strictly synchronously via [`submit_sync`], which encodes a
+//!   [`CommandBatch`], commits it, and blocks on `waitUntilCompleted()` before returning.
+//! - Because no GPU command buffer is ever left in flight after [`submit_sync`] returns,
+//!   CPU shared-memory access via [`Buffer::as_slice`] / [`Buffer::as_mut_slice`] can never
+//!   data-race with an executing GPU kernel.
+//! - [`CommandBatch`] retains strong references to every bound `MTLBuffer` until after GPU
+//!   completion, and its [`Drop`] impl guarantees `endEncoding()` is always called even on
+//!   early error returns or unwinds.
 
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use bytemuck::Pod;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
+use objc2::{msg_send, sel};
 use objc2_foundation::NSString;
 use objc2_metal::{
     MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLCompileOptions,
@@ -45,7 +56,8 @@ impl GpuDevice {
     }
 
     /// Compile a Metal Shading Language source string at runtime with explicit safe math mode
-    /// (`MTLMathMode::Safe`, disabling fast-math reassociation) and register it under `lib_name`.
+    /// (`MTLMathMode::Safe` on macOS 15+, falling back to `fastMathEnabled = false` on macOS 14)
+    /// and register it under `lib_name`.
     pub fn compile_library(&mut self, lib_name: &str, source: &str) -> Result<()> {
         if self.libraries.contains_key(lib_name) {
             return Ok(());
@@ -53,8 +65,18 @@ impl GpuDevice {
         let lib = objc2::rc::autoreleasepool(|_| -> Result<_> {
             let ns_source = NSString::from_str(source);
             let options = MTLCompileOptions::new();
-            // Explicitly disable fast-math / reassociation where kernels depend on op order.
-            options.setMathMode(MTLMathMode::Safe);
+            // Runtime check so macOS 14 (which lacks `setMathMode:`) falls back cleanly
+            // to `setFastMathEnabled(false)`, while macOS 15+ uses `MTLMathMode::Safe`.
+            // SAFETY: `options` is a valid `MTLCompileOptions` NSObject; `respondsToSelector:`
+            // is a standard read-only NSObject query.
+            let has_math_mode: bool =
+                unsafe { msg_send![&*options, respondsToSelector: sel!(setMathMode:)] };
+            if has_math_mode {
+                options.setMathMode(MTLMathMode::Safe);
+            } else {
+                #[allow(deprecated)]
+                options.setFastMathEnabled(false);
+            }
             self.device
                 .newLibraryWithSource_options_error(&ns_source, Some(&options))
                 .map_err(|err| anyhow!("Metal shader compile failed ({lib_name}): {err:?}"))
@@ -92,23 +114,44 @@ impl GpuDevice {
     }
 
     /// Allocate a zero-initialized shared-memory GPU buffer for `len` elements of `T`.
-    /// Note: allocates at least 4 bytes so zero-length slices still have a valid Metal buffer.
+    /// Allocates at least 4 bytes so zero-length slices still hold a valid Metal buffer.
     pub fn alloc_zeroed<T: Pod>(&self, len: usize) -> Result<Buffer<T>> {
-        let byte_len = len.saturating_mul(std::mem::size_of::<T>());
+        let elem_size = std::mem::size_of::<T>();
+        ensure!(elem_size > 0, "Zero-sized GPU buffers are not supported");
+        let byte_len = len
+            .checked_mul(elem_size)
+            .ok_or_else(|| anyhow!("GPU buffer byte size overflow (len={len}, elem={elem_size})"))?;
+        ensure!(
+            byte_len <= isize::MAX as usize,
+            "GPU buffer byte size {byte_len} exceeds Rust slice limit"
+        );
         let alloc_bytes = byte_len.max(4);
+        let max_len = self.device.maxBufferLength();
+        if max_len > 0 && alloc_bytes > max_len {
+            bail!(
+                "Requested GPU buffer size {alloc_bytes} exceeds device maxBufferLength {max_len}"
+            );
+        }
         let raw = self
             .device
             .newBufferWithLength_options(alloc_bytes, MTLResourceOptions::StorageModeShared)
             .ok_or_else(|| anyhow!("Failed to allocate Metal buffer of {alloc_bytes} bytes"))?;
-        // SAFETY: `StorageModeShared` buffer is CPU-accessible and has at least `alloc_bytes` valid bytes.
+        let ptr_addr = raw.contents().as_ptr() as usize;
+        ensure!(
+            ptr_addr.is_multiple_of(std::mem::align_of::<T>()),
+            "Metal buffer pointer {ptr_addr:#x} is not aligned to {}",
+            std::mem::align_of::<T>()
+        );
+        // SAFETY: `StorageModeShared` buffer is CPU-accessible, freshly allocated with no other
+        // references, and has `alloc_bytes` writable bytes.
         unsafe {
-            let ptr = raw.contents().as_ptr() as *mut u8;
-            std::ptr::write_bytes(ptr, 0, alloc_bytes);
+            std::ptr::write_bytes(raw.contents().as_ptr() as *mut u8, 0, alloc_bytes);
         }
         Ok(Buffer {
             raw,
             len,
             cap: len,
+            alloc_bytes,
             _marker: PhantomData,
         })
     }
@@ -120,8 +163,7 @@ impl GpuDevice {
         Ok(buf)
     }
 
-    /// Begin a new Metal command batch (command buffer + compute command encoder).
-    pub fn begin_batch(&self) -> Result<CommandBatch> {
+    fn begin_batch(&self) -> Result<CommandBatch> {
         let cmd = self
             .queue
             .commandBuffer()
@@ -129,12 +171,12 @@ impl GpuDevice {
         let encoder = cmd
             .computeCommandEncoder()
             .ok_or_else(|| anyhow!("Failed to create Metal compute command encoder"))?;
-        Ok(CommandBatch { cmd, encoder })
-    }
-
-    /// Execute a closure within an Objective-C autorelease pool (keeps temporary Cocoa objects bounded).
-    pub fn with_autorelease_pool<R>(&self, f: impl FnOnce() -> R) -> R {
-        objc2::rc::autoreleasepool(|_| f())
+        Ok(CommandBatch {
+            cmd,
+            encoder,
+            retained_buffers: Vec::new(),
+            ended: false,
+        })
     }
 }
 
@@ -159,6 +201,7 @@ pub struct Buffer<T: Pod> {
     raw: Retained<ProtocolObject<dyn MTLBuffer>>,
     len: usize,
     cap: usize,
+    alloc_bytes: usize,
     _marker: PhantomData<T>,
 }
 
@@ -179,39 +222,44 @@ impl<T: Pod> Buffer<T> {
         self.len * std::mem::size_of::<T>()
     }
 
-    /// Ensure capacity is at least `new_len` (reallocating if needed) and set logical length.
+    /// Ensure capacity is at least `new_len` (atomically reallocating if needed) and set logical length.
+    /// If allocation fails, `self` is left completely unchanged.
     pub fn ensure_len(&mut self, gpu: &GpuDevice, new_len: usize) -> Result<()> {
         if new_len > self.cap {
-            *self = gpu.alloc_zeroed::<T>(new_len)?;
+            let replacement = gpu.alloc_zeroed::<T>(new_len)?;
+            *self = replacement;
         } else {
             self.len = new_len;
         }
         Ok(())
     }
 
-    /// View buffer contents on CPU (caller must ensure no GPU work is currently writing to it).
+    /// View buffer contents on CPU (sound because all GPU execution is synchronous).
     pub fn as_slice(&self) -> &[T] {
         if self.len == 0 {
             return &[];
         }
-        // SAFETY: Buffer is `StorageModeShared`, aligned to page boundary (4096+ bytes) >= align_of::<T>(),
-        // and contains `self.len` initialized `Pod` elements.
-        unsafe {
-            let ptr = self.raw.contents().as_ptr() as *const T;
-            std::slice::from_raw_parts(ptr, self.len)
-        }
+        let bytes = self.byte_len();
+        assert!(self.len <= self.cap && bytes <= self.alloc_bytes);
+        let ptr = self.raw.contents().as_ptr() as *const T;
+        assert_eq!((ptr as usize) % std::mem::align_of::<T>(), 0);
+        // SAFETY: Buffer is `StorageModeShared`, no GPU command buffer is in flight, pointer is
+        // aligned for `T: Pod`, and `self.len * size_of::<T>() <= self.alloc_bytes <= isize::MAX`.
+        unsafe { std::slice::from_raw_parts(ptr, self.len) }
     }
 
-    /// Mutable CPU view of buffer contents (caller must ensure no GPU work is accessing it).
+    /// Mutable CPU view of buffer contents (sound because all GPU execution is synchronous).
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         if self.len == 0 {
             return &mut [];
         }
-        // SAFETY: Buffer is `StorageModeShared`, uniquely borrowed via `&mut self`, aligned, and `T: Pod`.
-        unsafe {
-            let ptr = self.raw.contents().as_ptr() as *mut T;
-            std::slice::from_raw_parts_mut(ptr, self.len)
-        }
+        let bytes = self.byte_len();
+        assert!(self.len <= self.cap && bytes <= self.alloc_bytes);
+        let ptr = self.raw.contents().as_ptr() as *mut T;
+        assert_eq!((ptr as usize) % std::mem::align_of::<T>(), 0);
+        // SAFETY: Buffer is `StorageModeShared`, uniquely borrowed via `&mut self`, no GPU command
+        // buffer is in flight, pointer is aligned for `T: Pod`, and byte range is in bounds.
+        unsafe { std::slice::from_raw_parts_mut(ptr, self.len) }
     }
 
     /// Copy host slice into buffer (panics if lengths differ).
@@ -222,7 +270,7 @@ impl<T: Pod> Buffer<T> {
         }
     }
 
-    /// Copy buffer contents to a new Vec<T>.
+    /// Copy buffer contents to a new `Vec<T>`.
     pub fn read_vec(&self) -> Vec<T> {
         self.as_slice().to_vec()
     }
@@ -232,10 +280,11 @@ impl<T: Pod> Buffer<T> {
         if self.len == 0 {
             return;
         }
-        // SAFETY: Uniquely borrowed shared buffer with `self.byte_len()` valid bytes.
+        let bytes = self.byte_len();
+        assert!(bytes <= self.alloc_bytes);
+        // SAFETY: Uniquely borrowed shared buffer, no GPU work in flight, `bytes <= self.alloc_bytes`.
         unsafe {
-            let ptr = self.raw.contents().as_ptr() as *mut u8;
-            std::ptr::write_bytes(ptr, 0, self.byte_len());
+            std::ptr::write_bytes(self.raw.contents().as_ptr() as *mut u8, 0, bytes);
         }
     }
 
@@ -245,31 +294,71 @@ impl<T: Pod> Buffer<T> {
     }
 }
 
-/// Safe command batch encoding one or more Metal compute dispatches into a single command buffer.
+/// Command batch encoding one or more Metal compute dispatches into a single command buffer.
+/// Created exclusively inside [`submit_sync`]; guarantees `endEncoding()` via `Drop`.
 pub struct CommandBatch {
     cmd: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
     encoder: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
+    retained_buffers: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
+    ended: bool,
+}
+
+impl Drop for CommandBatch {
+    fn drop(&mut self) {
+        if !self.ended {
+            self.encoder.endEncoding();
+            self.ended = true;
+        }
+    }
 }
 
 impl CommandBatch {
-    pub fn set_pipeline(&self, pipeline: &Pipeline) {
+    pub fn set_pipeline(&mut self, pipeline: &Pipeline) {
         self.encoder.setComputePipelineState(&pipeline.pso);
     }
 
-    pub fn set_buffer<T: Pod>(&self, index: usize, buffer: &Buffer<T>) {
-        self.set_buffer_offset(index, buffer, 0);
+    pub fn set_buffer<T: Pod>(&mut self, index: usize, buffer: &Buffer<T>) {
+        self.retained_buffers.push(buffer.raw.clone());
+        // SAFETY: `buffer.raw` is retained in `self.retained_buffers` until after GPU completion
+        // and offset 0 is always within `buffer.alloc_bytes >= 4`.
+        unsafe {
+            self.encoder
+                .setBuffer_offset_atIndex(Some(&buffer.raw), 0, index);
+        }
     }
 
-    pub fn set_buffer_offset<T: Pod>(&self, index: usize, buffer: &Buffer<T>, byte_offset: usize) {
-        // SAFETY: `buffer.raw` is a valid Metal buffer kept alive until `commit_and_wait`.
+    pub fn set_buffer_offset<T: Pod>(
+        &mut self,
+        index: usize,
+        buffer: &Buffer<T>,
+        byte_offset: usize,
+    ) -> Result<()> {
+        ensure!(
+            byte_offset <= buffer.alloc_bytes,
+            "Buffer offset {byte_offset} out of bounds for buffer of {} bytes",
+            buffer.alloc_bytes
+        );
+        ensure!(
+            byte_offset.is_multiple_of(std::mem::align_of::<T>()),
+            "Buffer offset {byte_offset} is not aligned to {}",
+            std::mem::align_of::<T>()
+        );
+        self.retained_buffers.push(buffer.raw.clone());
+        // SAFETY: `buffer.raw` is retained until GPU completion and `byte_offset` is validated.
         unsafe {
             self.encoder
                 .setBuffer_offset_atIndex(Some(&buffer.raw), byte_offset, index);
         }
+        Ok(())
     }
 
-    pub fn set_bytes<T: Pod>(&self, index: usize, value: &T) {
+    pub fn set_bytes<T: Pod>(&mut self, index: usize, value: &T) {
         let bytes = bytemuck::bytes_of(value);
+        assert!(
+            bytes.len() <= 4096,
+            "Metal setBytes payload ({} bytes) exceeds 4 KiB limit",
+            bytes.len()
+        );
         let ptr = NonNull::new(bytes.as_ptr() as *mut std::ffi::c_void)
             .expect("stack value pointer is non-null");
         // SAFETY: Metal copies `bytes.len()` bytes immediately during encoding.
@@ -278,16 +367,8 @@ impl CommandBatch {
         }
     }
 
-    pub fn set_threadgroup_memory_length(&self, index: usize, byte_len: usize) {
-        // SAFETY: Valid threadgroup memory binding for current pipeline.
-        unsafe {
-            self.encoder
-                .setThreadgroupMemoryLength_atIndex(byte_len, index);
-        }
-    }
-
     /// Dispatch a 1D non-uniform grid of `threads` threads with threadgroup size `tg_size`.
-    pub fn dispatch_1d(&self, threads: usize, tg_size: usize) {
+    pub fn dispatch_1d(&mut self, threads: usize, tg_size: usize) {
         if threads == 0 {
             return;
         }
@@ -306,7 +387,7 @@ impl CommandBatch {
 
     /// Dispatch explicit threadgroups `(gx, gy, gz)` of size `(tx, ty, tz)`.
     pub fn dispatch_threadgroups(
-        &self,
+        &mut self,
         groups: (usize, usize, usize),
         threads_per_group: (usize, usize, usize),
     ) {
@@ -327,15 +408,9 @@ impl CommandBatch {
             .dispatchThreadgroups_threadsPerThreadgroup(grid, tg);
     }
 
-    /// Insert a memory barrier between dependent compute dispatches within the same encoder.
-    pub fn memory_barrier_buffers(&self) {
-        self.encoder
-            .memoryBarrierWithScope(objc2_metal::MTLBarrierScope::Buffers);
-    }
-
-    /// End encoding, commit the command buffer, and wait until the GPU completes.
-    pub fn commit_and_wait(self) -> Result<()> {
+    fn commit_and_wait(mut self) -> Result<()> {
         self.encoder.endEncoding();
+        self.ended = true;
         self.cmd.commit();
         self.cmd.waitUntilCompleted();
         if let Some(err) = self.cmd.error() {
@@ -343,38 +418,18 @@ impl CommandBatch {
         }
         Ok(())
     }
-
-    /// End encoding and commit asynchronously without waiting (for pipelining).
-    pub fn commit(self) -> PendingCommand {
-        self.encoder.endEncoding();
-        self.cmd.commit();
-        PendingCommand { cmd: self.cmd }
-    }
 }
 
-/// Handle to an in-flight Metal command buffer.
-pub struct PendingCommand {
-    cmd: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
-}
-
-impl PendingCommand {
-    pub fn wait(self) -> Result<()> {
-        self.cmd.waitUntilCompleted();
-        if let Some(err) = self.cmd.error() {
-            return Err(anyhow!("Metal command buffer execution failed: {err:?}"));
-        }
-        Ok(())
-    }
-}
-
-/// Helper to create a compute command batch, run encoding, commit, and wait inside an autorelease pool.
+/// Encode a compute batch, commit it, and block until GPU completion inside an autorelease pool.
+/// If `encode` returns an error or panics, [`CommandBatch::drop`] ends the encoder cleanly
+/// without committing.
 pub fn submit_sync<F>(gpu: &GpuDevice, encode: F) -> Result<()>
 where
-    F: FnOnce(&CommandBatch) -> Result<()>,
+    F: FnOnce(&mut CommandBatch) -> Result<()>,
 {
     objc2::rc::autoreleasepool(|_| {
-        let batch = gpu.begin_batch().context("begin Metal command batch")?;
-        encode(&batch)?;
+        let mut batch = gpu.begin_batch().context("begin Metal command batch")?;
+        encode(&mut batch)?;
         batch.commit_and_wait()
     })
 }
